@@ -51,10 +51,13 @@ pub fn candidates(title: &str, artist: &str) -> Vec<(String, String)> {
         push(&mut out, artist, title);
         push(&mut out, &channel, title);
     } else if let [a, b, ..] = main.as_slice() {
-        // one side of "A - B" is the artist
-        if !channel.is_empty() && artist_matches(a, &channel) {
+        // one side of "A - B" is the artist; a bracket like "(X Remix)" may name the channel too
+        let is_channel = |part: &str| {
+            !channel.is_empty() && artist_matches(&drop_brackets(part, |_| true), &channel)
+        };
+        if is_channel(a) {
             push(&mut out, &first_artist(a), b);
-        } else if !channel.is_empty() && artist_matches(b, &channel) {
+        } else if is_channel(b) {
             push(&mut out, &first_artist(b), a);
         } else {
             push(&mut out, &first_artist(a), b);
@@ -299,6 +302,16 @@ mod tests {
             "VieMusic",
             "SOOBIN",
             "Ai Mà Biết Được",
+        );
+    }
+
+    #[test]
+    fn channel_named_in_a_remix_tag_is_not_the_artist() {
+        has(
+            "She Neva Knows (CM1X REMIX) - JustaTee",
+            "CM1X Official",
+            "JustaTee",
+            "She Neva Knows (CM1X REMIX)",
         );
     }
 
