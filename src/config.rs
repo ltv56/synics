@@ -9,9 +9,13 @@ pub struct Config {
     pub anchor_bottom: Option<i32>,
 }
 
-fn config_path() -> Option<PathBuf> {
+pub fn dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(base).join("synics").join("config.json"))
+    Some(PathBuf::from(base).join("synics"))
+}
+
+fn config_path() -> Option<PathBuf> {
+    Some(dir()?.join("config.json"))
 }
 
 pub fn load() -> Config {

@@ -2,6 +2,7 @@ use std::sync::mpsc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::offset::Offsets;
 use crate::{lrc, lrclib, smtc};
 
 const SMTC_POLL: Duration = Duration::from_millis(500);
@@ -11,6 +12,8 @@ const DURATION_JITTER: Duration = Duration::from_secs(2);
 const VIDEO_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
 const END_TAIL_GRACE: Duration = Duration::from_secs(45);
 const MAX_SMTC_ERRORS: u32 = 3;
+// text shown a touch early reads as on time
+const LEAD_MS: i64 = 150;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayState {
@@ -107,10 +110,22 @@ fn format_intro(title: &str, artist: &str) -> String {
     }
 }
 
+/// Where to read the lyrics from when the player is at `pos`.
+fn lyric_position(pos: Duration, shift_ms: i64) -> Duration {
+    let total = shift_ms.saturating_add(LEAD_MS);
+    let by = Duration::from_millis(total.unsigned_abs());
+    if total >= 0 {
+        pos.saturating_add(by)
+    } else {
+        pos.saturating_sub(by)
+    }
+}
+
 fn compute_display(
     key: Option<&TrackKey>,
     clock: Option<&Clock>,
     lyrics: Option<&[lrc::Line]>,
+    shift_ms: i64,
 ) -> DisplayState {
     let (Some(key), Some(clock), Some(lines)) = (key, clock, lyrics) else {
         return DisplayState::Hidden;
@@ -119,7 +134,7 @@ fn compute_display(
         return DisplayState::Hidden;
     }
 
-    let pos = clock.now();
+    let pos = lyric_position(clock.now(), shift_ms);
     if let Some(last) = lines.iter().rev().find(|l| !l.text.is_empty())
         && pos > last.time + END_TAIL_GRACE
     {
@@ -165,6 +180,7 @@ where
     let mut current_key: Option<TrackKey> = None;
     let mut clock: Option<Clock> = None;
     let mut lyrics: Option<Vec<lrc::Line>> = None;
+    let mut shift_ms = 0;
     let mut last_display = DisplayState::Hidden;
     let mut last_poll: Option<Instant> = None;
     let mut smtc_errors = 0u32;
@@ -200,6 +216,12 @@ where
                                 current_key = Some(key.clone());
                                 clock = Some(Clock::new(track));
                                 lyrics = None;
+                                // read on each new track, so a hand edit needs no restart
+                                shift_ms = Offsets::load().shift_ms(
+                                    &track.artist,
+                                    &track.title,
+                                    track.duration,
+                                );
 
                                 if track.duration >= VIDEO_MAX_DURATION {
                                     on_event(Event::LyricsStatus(
@@ -256,7 +278,12 @@ where
             }
         }
 
-        let display = compute_display(current_key.as_ref(), clock.as_ref(), lyrics.as_deref());
+        let display = compute_display(
+            current_key.as_ref(),
+            clock.as_ref(),
+            lyrics.as_deref(),
+            shift_ms,
+        );
         if display != last_display {
             last_display = display.clone();
             on_event(Event::Display(display));
@@ -290,6 +317,21 @@ mod tests {
         clock.base_at -= secs(5);
         clock.sync(&track);
         assert!(clock.now() >= secs(15));
+    }
+
+    #[test]
+    fn lyric_position_moves_by_the_offset_and_the_default_lead() {
+        assert_eq!(lyric_position(secs(10), 0), Duration::from_millis(10_150));
+        assert_eq!(
+            lyric_position(secs(10), 2000),
+            Duration::from_millis(12_150)
+        );
+        assert_eq!(
+            lyric_position(secs(10), -2000),
+            Duration::from_millis(8_150)
+        );
+        assert_eq!(lyric_position(secs(1), -5000), Duration::ZERO);
+        assert_eq!(lyric_position(secs(1), i64::MIN), Duration::ZERO);
     }
 
     #[test]

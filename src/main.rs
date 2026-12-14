@@ -2,6 +2,7 @@ mod config;
 mod engine;
 mod lrc;
 mod lrclib;
+mod offset;
 mod overlay;
 mod smtc;
 mod title;
