@@ -1,0 +1,8 @@
+[package]
+name = "synics"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+windows = { version = "0.101.0", features = ["Media_Control", "Foundation", "Foundation_Collections"] }
