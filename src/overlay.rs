@@ -270,19 +270,10 @@ impl Renderer {
 
                 let bg_brush = self.target.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
-                        r: 0.07,
-                        g: 0.07,
-                        b: 0.10,
-                        a: 0.80,
-                    },
-                    None,
-                )?;
-                let border_brush = self.target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.14,
+                        r: 0.16,
+                        g: 0.16,
+                        b: 0.16,
+                        a: 0.55,
                     },
                     None,
                 )?;
@@ -297,9 +288,9 @@ impl Renderer {
                 )?;
                 let sec_brush = self.target.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
-                        r: 0.86,
-                        g: 0.88,
-                        b: 0.92,
+                        r: 0.90,
+                        g: 0.90,
+                        b: 0.90,
                         a: 0.62,
                     },
                     None,
@@ -317,8 +308,6 @@ impl Renderer {
                     radiusY: radius,
                 };
                 self.target.FillRoundedRectangle(&pill, &bg_brush);
-                self.target
-                    .DrawRoundedRectangle(&pill, &border_brush, 1.0, None);
 
                 self.target.DrawTextLayout(
                     Vector2 {
