@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
@@ -43,8 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
-    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Result, w};
@@ -107,7 +107,7 @@ struct Renderer {
     target: ID2D1DCRenderTarget,
     primary_fmt: IDWriteTextFormat,
     secondary_fmt: IDWriteTextFormat,
-    dpi: f32,
+    dpi: Cell<f32>,
 }
 
 impl Renderer {
@@ -161,9 +161,14 @@ impl Renderer {
                 target,
                 primary_fmt,
                 secondary_fmt,
-                dpi,
+                dpi: Cell::new(dpi),
             })
         }
+    }
+
+    fn set_dpi(&self, dpi: f32) {
+        unsafe { self.target.SetDpi(dpi, dpi) };
+        self.dpi.set(dpi);
     }
 
     fn make_layout(
@@ -194,7 +199,7 @@ impl Renderer {
         anchor: (i32, i32),
         alpha: u8,
     ) -> Result<(i32, i32)> {
-        let scale = self.dpi / 96.0;
+        let scale = self.dpi.get() / 96.0;
         let work = monitor_work_area(POINT {
             x: anchor.0,
             y: anchor.1,
@@ -474,7 +479,10 @@ fn refresh_overlay(hwnd: HWND, state: &WindowState, fade: bool) {
 
     let (user_hidden, anchor) = {
         let ui = state.ui.borrow();
-        (ui.user_hidden, current_anchor(&ui.cfg, state.renderer.dpi))
+        (
+            ui.user_hidden,
+            current_anchor(&ui.cfg, state.renderer.dpi.get()),
+        )
     };
 
     if user_hidden {
@@ -593,6 +601,14 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            state.renderer.set_dpi((wparam.0 & 0xFFFF) as f32);
+            // this can arrive in the middle of a render, so redraw afterwards
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
         WM_APP_UPDATE => {
             refresh_overlay(hwnd, state, true);
             LRESULT(0)
@@ -675,7 +691,7 @@ unsafe extern "system" fn wnd_proc(
             if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
                 {
                     let mut ui = state.ui.borrow_mut();
-                    let anchor = current_anchor(&ui.cfg, state.renderer.dpi);
+                    let anchor = current_anchor(&ui.cfg, state.renderer.dpi.get());
                     ui.drag = Some(DragState {
                         start_cursor: cursor,
                         start_anchor: anchor,
