@@ -1,0 +1,5 @@
+/target/
+
+# local
+.env
+.claude/settings.local.json
