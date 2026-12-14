@@ -1,0 +1,359 @@
+use std::time::Duration;
+
+use serde::Deserialize;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::lrc::{self, Line};
+
+const USER_AGENT: &str = "synics/0.1.0 (https://github.com/ltv56/synics)";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DURATION_DIFF_SECS: f64 = 5.0;
+
+#[derive(Debug)]
+pub enum FetchOutcome {
+    Found(Vec<Line>),
+    NotFound,
+    NetworkError(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LrcRecord {
+    #[serde(default)]
+    track_name: String,
+    #[serde(default)]
+    artist_name: String,
+    duration: Option<f64>,
+    #[serde(default)]
+    instrumental: bool,
+    synced_lyrics: Option<String>,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new() -> Self {
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
+        let config = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: config.into(),
+        }
+    }
+
+    pub fn fetch(&self, title: &str, artist: &str, duration: Duration) -> FetchOutcome {
+        let title = title.trim();
+        let artist = artist.trim();
+        if title.is_empty() {
+            return FetchOutcome::NotFound;
+        }
+
+        let mut had_network_error = None;
+        let mut candidates = Vec::new();
+
+        // 1. Exact lookup via /api/get
+        let mut get_params = vec![("track_name", title.to_string())];
+        if !artist.is_empty() {
+            get_params.push(("artist_name", artist.to_string()));
+        }
+        if !duration.is_zero() {
+            get_params.push(("duration", duration.as_secs().to_string()));
+        }
+        match self.request_one("https://lrclib.net/api/get", &get_params) {
+            Ok(Some(rec)) => {
+                candidates.push(rec);
+                if let Some(lines) = pick_best(&candidates, title, artist, duration) {
+                    return FetchOutcome::Found(lines);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => had_network_error = Some(e),
+        }
+
+        // 2. Structured search via /api/search?track_name=...&artist_name=...
+        let mut search_params = vec![("track_name", title.to_string())];
+        if !artist.is_empty() {
+            search_params.push(("artist_name", artist.to_string()));
+        }
+        match self.request_many("https://lrclib.net/api/search", &search_params) {
+            Ok(mut recs) => {
+                candidates.append(&mut recs);
+                if let Some(lines) = pick_best(&candidates, title, artist, duration) {
+                    return FetchOutcome::Found(lines);
+                }
+            }
+            Err(e) => had_network_error = Some(e),
+        }
+
+        // 3. Fallback free-text search via /api/search?q=...
+        let q = if artist.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} {artist}")
+        };
+        match self.request_many("https://lrclib.net/api/search", &[("q", q)]) {
+            Ok(mut recs) => {
+                candidates.append(&mut recs);
+                if let Some(lines) = pick_best(&candidates, title, artist, duration) {
+                    return FetchOutcome::Found(lines);
+                }
+            }
+            Err(e) => had_network_error = Some(e),
+        }
+
+        if let Some(err) = had_network_error {
+            FetchOutcome::NetworkError(err)
+        } else {
+            FetchOutcome::NotFound
+        }
+    }
+
+    fn request_one(
+        &self,
+        url: &str,
+        params: &[(&str, String)],
+    ) -> Result<Option<LrcRecord>, String> {
+        let mut req = self.agent.get(url).header("User-Agent", USER_AGENT);
+        for (k, v) in params {
+            req = req.query(*k, v);
+        }
+        let mut resp = req.call().map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if status >= 400 {
+            return Err(format!("HTTP {status}"));
+        }
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        let rec: LrcRecord = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        Ok(Some(rec))
+    }
+
+    fn request_many(&self, url: &str, params: &[(&str, String)]) -> Result<Vec<LrcRecord>, String> {
+        let mut req = self.agent.get(url).header("User-Agent", USER_AGENT);
+        for (k, v) in params {
+            req = req.query(*k, v);
+        }
+        let mut resp = req.call().map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(Vec::new());
+        }
+        if status >= 400 {
+            return Err(format!("HTTP {status}"));
+        }
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        let recs: Vec<LrcRecord> = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        Ok(recs)
+    }
+}
+
+/// Lowercase, map đ -> d, strip combining diacritics, collapse punctuation to single spaces.
+pub fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+
+    for ch in s.to_lowercase().chars() {
+        let ch = if ch == 'đ' { 'd' } else { ch };
+        for c in ch.nfkd() {
+            if c.is_alphanumeric() {
+                out.push(c);
+                prev_space = false;
+            } else if !is_combining_mark(c) && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        }
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+fn artist_matches(found: &str, wanted: &str) -> bool {
+    let f = fold(found);
+    let w = fold(wanted);
+    if w.is_empty() {
+        return true;
+    }
+    if f.is_empty() {
+        return false;
+    }
+    let fc: String = f.chars().filter(|c| !c.is_whitespace()).collect();
+    let wc: String = w.chars().filter(|c| !c.is_whitespace()).collect();
+    if fc.contains(&wc) || wc.contains(&fc) {
+        return true;
+    }
+    f.split_whitespace()
+        .filter(|tok| tok.len() > 1)
+        .any(|ft| w.split_whitespace().any(|wt| wt.len() > 1 && wt == ft))
+}
+
+fn pick_best(
+    records: &[LrcRecord],
+    wanted_title: &str,
+    wanted_artist: &str,
+    wanted_duration: Duration,
+) -> Option<Vec<Line>> {
+    let want_t = fold(wanted_title);
+    let want_secs = if wanted_duration.is_zero() {
+        None
+    } else {
+        Some(wanted_duration.as_secs_f64())
+    };
+
+    let mut best: Option<(f64, Vec<Line>)> = None;
+
+    for rec in records {
+        if rec.instrumental {
+            continue;
+        }
+        let Some(raw_lrc) = rec.synced_lyrics.as_deref() else {
+            continue;
+        };
+        if fold(&rec.track_name) != want_t {
+            continue;
+        }
+        if !artist_matches(&rec.artist_name, wanted_artist) {
+            continue;
+        }
+
+        let diff = match (
+            want_secs,
+            rec.duration.filter(|d| d.is_finite() && *d > 0.0),
+        ) {
+            (Some(w), Some(c)) => {
+                let d = (c - w).abs();
+                if d > MAX_DURATION_DIFF_SECS {
+                    continue;
+                }
+                d
+            }
+            // missing duration ranks behind timed matches
+            _ => 999.0,
+        };
+
+        let lines = lrc::parse(raw_lrc);
+        if !lrc::is_valid(&lines, wanted_duration) {
+            continue;
+        }
+
+        if best.as_ref().is_none_or(|(best_diff, _)| diff < *best_diff) {
+            best = Some((diff, lines));
+        }
+    }
+
+    best.map(|(_, lines)| lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_lrc() -> String {
+        "[00:10.00]Dòng một\n[01:00.00]Dòng hai\n[02:50.00]Dòng ba\n".into()
+    }
+
+    #[test]
+    fn folds_vietnamese_diacritics_and_d_stroke() {
+        assert_eq!(fold("Nơi Này Có Anh"), "noi nay co anh");
+        assert_eq!(
+            fold("Đừng Làm Trái Tim Anh Đau!"),
+            "dung lam trai tim anh dau"
+        );
+        assert_eq!(fold("Sơn Tùng M-TP"), "son tung m tp");
+    }
+
+    #[test]
+    fn matches_artists_with_spacing_or_shared_tokens() {
+        assert!(artist_matches("Sơn Tùng M-TP", "Son Tung M-TP"));
+        assert!(artist_matches("HIEUTHUHAI, HURRYKNG", "Hieu Thu Hai"));
+        assert!(!artist_matches("Bích Phương", "Sơn Tùng M-TP"));
+    }
+
+    #[test]
+    fn picks_closest_duration_and_rejects_mismatches() {
+        let records = vec![
+            LrcRecord {
+                track_name: "Noi Nay Co Anh".into(),
+                artist_name: "Son Tung M-TP".into(),
+                duration: Some(250.0), // too far from 180s
+                instrumental: false,
+                synced_lyrics: Some(sample_lrc()),
+            },
+            LrcRecord {
+                track_name: "Nơi Này Có Anh".into(),
+                artist_name: "Sơn Tùng M-TP".into(),
+                duration: None,
+                instrumental: false,
+                synced_lyrics: Some("[00:10.00]a\n[01:00.00]b\n[02:40.00]untimed\n".into()),
+            },
+            LrcRecord {
+                track_name: "Nơi Này Có Anh".into(),
+                artist_name: "Sơn Tùng M-TP".into(),
+                duration: Some(182.0),
+                instrumental: false,
+                synced_lyrics: Some(sample_lrc()),
+            },
+        ];
+
+        let picked = pick_best(
+            &records,
+            "Nơi Này Có Anh",
+            "Sơn Tùng M-TP",
+            Duration::from_secs(180),
+        )
+        .expect("should pick timed match within 5s");
+        assert_eq!(picked[2].text, "Dòng ba");
+    }
+
+    #[test]
+    fn rejects_wrong_artist_or_instrumental() {
+        let records = vec![
+            LrcRecord {
+                track_name: "Nơi Này Có Anh".into(),
+                artist_name: "Someone Else".into(),
+                duration: Some(180.0),
+                instrumental: false,
+                synced_lyrics: Some(sample_lrc()),
+            },
+            LrcRecord {
+                track_name: "Nơi Này Có Anh".into(),
+                artist_name: "Sơn Tùng M-TP".into(),
+                duration: Some(180.0),
+                instrumental: true,
+                synced_lyrics: Some(sample_lrc()),
+            },
+        ];
+        assert!(
+            pick_best(
+                &records,
+                "Nơi Này Có Anh",
+                "Sơn Tùng M-TP",
+                Duration::from_secs(180)
+            )
+            .is_none()
+        );
+    }
+}
