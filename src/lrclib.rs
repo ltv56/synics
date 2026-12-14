@@ -202,7 +202,8 @@ fn artist_matches(found: &str, wanted: &str) -> bool {
     }
     let fc: String = f.chars().filter(|c| !c.is_whitespace()).collect();
     let wc: String = w.chars().filter(|c| !c.is_whitespace()).collect();
-    if fc.contains(&wc) || wc.contains(&fc) {
+    // short names like "vu" sit inside many others
+    if fc.len().min(wc.len()) >= 4 && (fc.contains(&wc) || wc.contains(&fc)) {
         return true;
     }
     f.split_whitespace()
@@ -290,6 +291,12 @@ mod tests {
         assert!(artist_matches("Sơn Tùng M-TP", "Son Tung M-TP"));
         assert!(artist_matches("HIEUTHUHAI, HURRYKNG", "Hieu Thu Hai"));
         assert!(!artist_matches("Bích Phương", "Sơn Tùng M-TP"));
+    }
+
+    #[test]
+    fn short_artist_name_needs_a_whole_word() {
+        assert!(!artist_matches("Vương Anh Tú", "Vũ."));
+        assert!(artist_matches("Vũ, Chillies", "Vũ."));
     }
 
     #[test]

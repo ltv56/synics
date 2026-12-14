@@ -7,6 +7,7 @@ use crate::{lrc, lrclib, smtc};
 const SMTC_POLL: Duration = Duration::from_millis(500);
 const TICK: Duration = Duration::from_millis(100);
 const SEEK_THRESHOLD: Duration = Duration::from_millis(1500);
+const DURATION_JITTER: Duration = Duration::from_secs(2);
 const VIDEO_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
 const END_TAIL_GRACE: Duration = Duration::from_secs(45);
 const MAX_SMTC_ERRORS: u32 = 3;
@@ -27,11 +28,22 @@ pub enum Event {
     Display(DisplayState),
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct TrackKey {
     app: String,
     title: String,
     artist: String,
+    duration: Duration,
+}
+
+// Browsers can publish the title before the new timeline, so a changed duration needs a new lookup.
+impl PartialEq for TrackKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.app == other.app
+            && self.title == other.title
+            && self.artist == other.artist
+            && self.duration.abs_diff(other.duration) <= DURATION_JITTER
+    }
 }
 
 struct Clock {
@@ -56,7 +68,10 @@ impl Clock {
         let playing = track.status == "playing";
         let reported = estimated_report(track);
         let current = self.now();
-        let drift = current.abs_diff(reported);
+        // without a report time the estimate is just the stale position, so drift means nothing
+        let drift = track
+            .age
+            .map_or(Duration::ZERO, |_| current.abs_diff(reported));
 
         if playing != self.playing || track.position != self.last_raw_pos || drift > SEEK_THRESHOLD
         {
@@ -175,6 +190,7 @@ where
                                 app: track.app.clone(),
                                 title: track.title.clone(),
                                 artist: track.artist.clone(),
+                                duration: track.duration,
                             };
                             if current_key.as_ref() != Some(&key) {
                                 on_event(Event::TrackChanged {
@@ -247,5 +263,44 @@ where
         }
 
         sleep(TICK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn keeps_counting_when_player_never_stamps_position() {
+        let track = smtc::Track {
+            app: "a".into(),
+            title: "t".into(),
+            artist: "x".into(),
+            album: String::new(),
+            duration: secs(200),
+            position: secs(10),
+            age: None,
+            status: "playing",
+        };
+        let mut clock = Clock::new(&track);
+        clock.base_at -= secs(5);
+        clock.sync(&track);
+        assert!(clock.now() >= secs(15));
+    }
+
+    #[test]
+    fn late_duration_counts_as_a_new_track() {
+        let key = |d| TrackKey {
+            app: "a".into(),
+            title: "t".into(),
+            artist: "x".into(),
+            duration: secs(d),
+        };
+        assert!(key(849) != key(284));
+        assert!(key(284) == key(285));
     }
 }
