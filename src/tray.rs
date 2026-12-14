@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Shell::{
@@ -6,15 +7,17 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON,
+    LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_NULL,
 };
 use windows::core::{PCWSTR, Result, w};
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 
 const ICON_ID: u32 = 1;
+const ICON_PNG: &[u8] = include_bytes!("../assets/note.png");
+const ICON_VERSION: u32 = 0x0003_0000;
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -36,6 +39,17 @@ fn tip(text: &str) -> [u16; 128] {
     out
 }
 
+fn icon() -> HICON {
+    static ICON: OnceLock<usize> = OnceLock::new();
+    let raw = *ICON.get_or_init(|| {
+        let made =
+            unsafe { CreateIconFromResourceEx(ICON_PNG, true, ICON_VERSION, 0, 0, LR_DEFAULTSIZE) };
+        // a failed load only leaves the icon blank
+        made.unwrap_or_default().0 as usize
+    });
+    HICON(raw as *mut _)
+}
+
 fn notify(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, text: &str) {
     let data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -43,8 +57,7 @@ fn notify(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, text: &str) {
         uID: ICON_ID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        // a failed load only leaves the icon blank
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+        hIcon: icon(),
         szTip: tip(text),
         ..Default::default()
     };
