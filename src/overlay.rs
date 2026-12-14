@@ -37,21 +37,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetCapture, UnregisterHotKey, VK_CONTROL, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_SIZEALL, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_SIZEALL, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Result, w};
 
 use crate::config::{self, Config};
 use crate::engine::{self, DisplayState, Event};
+use crate::tray;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
+
+const WM_APP_TIP: u32 = WM_APP + 3;
+const IDLE_TIP: &str = "synics";
 
 const TIMER_MODS: usize = 1;
 const TIMER_FADE: usize = 2;
@@ -80,6 +85,8 @@ struct UiState {
     visible: bool,
     user_hidden: bool,
     click_through: bool,
+    /// Off from the tray menu: the bar takes the mouse without Ctrl+Alt.
+    allow_click_through: bool,
     last_size: (i32, i32),
     drag: Option<DragState>,
     fade_start: Option<Instant>,
@@ -87,6 +94,9 @@ struct UiState {
 
 struct WindowState {
     shared: Arc<Mutex<DisplayState>>,
+    tip: Arc<Mutex<String>>,
+    /// Sent by Explorer after it restarts and loses every tray icon.
+    taskbar_created: u32,
     renderer: Renderer,
     ui: RefCell<UiState>,
 }
@@ -515,6 +525,46 @@ fn refresh_overlay(hwnd: HWND, state: &WindowState, fade: bool) {
     }
 }
 
+fn current_tip(state: &WindowState) -> String {
+    state
+        .tip
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_else(|_| IDLE_TIP.into())
+}
+
+fn toggle_bar(hwnd: HWND, state: &WindowState) {
+    {
+        let mut ui = state.ui.borrow_mut();
+        ui.user_hidden = !ui.user_hidden;
+    }
+    refresh_overlay(hwnd, state, false);
+}
+
+fn on_tray_menu(hwnd: HWND, state: &WindowState) {
+    // the menu runs its own message loop, so no borrow may be held across it
+    let (hidden, allow) = {
+        let ui = state.ui.borrow();
+        (ui.user_hidden, ui.allow_click_through)
+    };
+    match tray::menu(hwnd, hidden, allow) {
+        Ok(Some(tray::Command::ToggleBar)) => toggle_bar(hwnd, state),
+        Ok(Some(tray::Command::ToggleClickThrough)) => {
+            {
+                let mut ui = state.ui.borrow_mut();
+                ui.allow_click_through = !allow;
+                ui.click_through = !allow;
+            }
+            set_click_through(hwnd, !allow);
+        }
+        Ok(Some(tray::Command::Quit)) => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        Ok(None) => {}
+        Err(e) => eprintln!("tray menu failed: {e}"),
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -527,18 +577,29 @@ unsafe extern "system" fn wnd_proc(
     }
     let state = unsafe { &*ptr };
 
+    if msg == state.taskbar_created {
+        tray::add(hwnd, &current_tip(state));
+        return LRESULT(0);
+    }
+
     match msg {
+        WM_APP_TIP => {
+            tray::set_tip(hwnd, &current_tip(state));
+            LRESULT(0)
+        }
+        tray::WM_TRAY => {
+            if matches!(lparam.0 as u32, WM_RBUTTONUP | WM_CONTEXTMENU) {
+                on_tray_menu(hwnd, state);
+            }
+            LRESULT(0)
+        }
         WM_APP_UPDATE => {
             refresh_overlay(hwnd, state, true);
             LRESULT(0)
         }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE {
-                {
-                    let mut ui = state.ui.borrow_mut();
-                    ui.user_hidden = !ui.user_hidden;
-                }
-                refresh_overlay(hwnd, state, false);
+                toggle_bar(hwnd, state);
             }
             LRESULT(0)
         }
@@ -547,7 +608,8 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_MODS => {
                     let (visible, dragging, desired_ct) = {
                         let ui = state.ui.borrow();
-                        let want_ct = !ctrl_alt_held() && ui.drag.is_none();
+                        let want_ct =
+                            ui.allow_click_through && !ctrl_alt_held() && ui.drag.is_none();
                         (ui.visible, ui.drag.is_some(), want_ct)
                     };
                     if visible && !dragging {
@@ -683,6 +745,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            tray::remove(hwnd);
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE);
                 let _ = KillTimer(Some(hwnd), TIMER_MODS);
@@ -750,14 +813,18 @@ fn run_inner() -> Result<()> {
     let shared = Arc::new(Mutex::new(DisplayState::Hidden));
     let cfg = config::load();
 
+    let tip = Arc::new(Mutex::new(IDLE_TIP.to_string()));
     let state = Box::new(WindowState {
         shared: Arc::clone(&shared),
+        tip: Arc::clone(&tip),
+        taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         renderer,
         ui: RefCell::new(UiState {
             cfg,
             visible: false,
             user_hidden: false,
             click_through: true,
+            allow_click_through: true,
             last_size: (1, 1),
             drag: None,
             fade_start: None,
@@ -779,22 +846,39 @@ fn run_inner() -> Result<()> {
     let hwnd_raw = hwnd.0 as usize;
     let engine_shared = Arc::clone(&shared);
     std::thread::spawn(move || {
-        let _ = engine::run(move |ev| {
-            if let Event::Display(display) = ev {
+        let mut song = String::new();
+        let post = move |msg| unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut c_void)),
+                msg,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        };
+        let set_tip = |text: String| {
+            if let Ok(mut guard) = tip.lock() {
+                *guard = text;
+            }
+            post(WM_APP_TIP);
+        };
+        let result = engine::run(|ev| match ev {
+            Event::TrackChanged { title, artist } => {
+                song = format!("{title} — {artist}");
+                set_tip(song.clone());
+            }
+            Event::LyricsStatus(status) => set_tip(format!("{song}\n{status}")),
+            Event::Display(display) => {
                 if let Ok(mut guard) = engine_shared.lock() {
                     *guard = display;
                 }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut c_void)),
-                        WM_APP_UPDATE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+                post(WM_APP_UPDATE);
             }
         });
+        if let Err(e) = result {
+            set_tip(format!("synics stopped: {e}"));
+        }
     });
+    tray::add(hwnd, IDLE_TIP);
 
     let mut msg = Default::default();
     unsafe {
