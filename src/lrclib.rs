@@ -1,12 +1,14 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::lrc::{self, Line};
+use crate::title::{candidates, match_key};
 
 const USER_AGENT: &str = "synics/0.1.0 (https://github.com/ltv56/synics)";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const FETCH_BUDGET: Duration = Duration::from_secs(10);
 const MAX_DURATION_DIFF_SECS: f64 = 5.0;
 
 #[derive(Debug)]
@@ -27,6 +29,12 @@ struct LrcRecord {
     #[serde(default)]
     instrumental: bool,
     synced_lyrics: Option<String>,
+}
+
+enum Lookup {
+    Get,
+    Search,
+    Query,
 }
 
 pub struct Client {
@@ -50,69 +58,61 @@ impl Client {
     }
 
     pub fn fetch(&self, title: &str, artist: &str, duration: Duration) -> FetchOutcome {
-        let title = title.trim();
-        let artist = artist.trim();
-        if title.is_empty() {
+        if title.trim().is_empty() {
             return FetchOutcome::NotFound;
         }
 
-        let mut had_network_error = None;
-        let mut candidates = Vec::new();
+        let pairs = candidates(title, artist);
+        let deadline = Instant::now() + FETCH_BUDGET;
+        let mut network_error = None;
 
-        // 1. Exact lookup via /api/get
-        let mut get_params = vec![("track_name", title.to_string())];
-        if !artist.is_empty() {
-            get_params.push(("artist_name", artist.to_string()));
-        }
-        if !duration.is_zero() {
-            get_params.push(("duration", duration.as_secs().to_string()));
-        }
-        match self.request_one("https://lrclib.net/api/get", &get_params) {
-            Ok(Some(rec)) => {
-                candidates.push(rec);
-                if let Some(lines) = pick_best(&candidates, title, artist, duration) {
-                    return FetchOutcome::Found(lines);
-                }
+        // exact and structured lookups for every pair first, loose free-text search last
+        let lookups = pairs
+            .iter()
+            .flat_map(|p| [(Lookup::Get, p), (Lookup::Search, p)])
+            .chain(pairs.iter().map(|p| (Lookup::Query, p)));
+
+        for (lookup, (artist, title)) in lookups {
+            let timeout = REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+            if timeout.is_zero() {
+                network_error.get_or_insert_with(|| "lookup timed out".to_string());
+                break;
             }
-            Ok(None) => {}
-            Err(e) => had_network_error = Some(e),
-        }
 
-        // 2. Structured search via /api/search?track_name=...&artist_name=...
-        let mut search_params = vec![("track_name", title.to_string())];
-        if !artist.is_empty() {
-            search_params.push(("artist_name", artist.to_string()));
-        }
-        match self.request_many("https://lrclib.net/api/search", &search_params) {
-            Ok(mut recs) => {
-                candidates.append(&mut recs);
-                if let Some(lines) = pick_best(&candidates, title, artist, duration) {
-                    return FetchOutcome::Found(lines);
-                }
+            let mut params = vec![("track_name", title.clone())];
+            if !artist.is_empty() {
+                params.push(("artist_name", artist.clone()));
             }
-            Err(e) => had_network_error = Some(e),
-        }
-
-        // 3. Fallback free-text search via /api/search?q=...
-        let q = if artist.is_empty() {
-            title.to_string()
-        } else {
-            format!("{title} {artist}")
-        };
-        match self.request_many("https://lrclib.net/api/search", &[("q", q)]) {
-            Ok(mut recs) => {
-                candidates.append(&mut recs);
-                if let Some(lines) = pick_best(&candidates, title, artist, duration) {
-                    return FetchOutcome::Found(lines);
+            let records = match lookup {
+                Lookup::Get => {
+                    if !duration.is_zero() {
+                        params.push(("duration", duration.as_secs().to_string()));
+                    }
+                    self.request_one("https://lrclib.net/api/get", &params, timeout)
+                        .map(|rec| rec.into_iter().collect())
                 }
+                Lookup::Search => {
+                    self.request_many("https://lrclib.net/api/search", &params, timeout)
+                }
+                Lookup::Query => {
+                    let q = format!("{title} {artist}").trim().to_string();
+                    self.request_many("https://lrclib.net/api/search", &[("q", q)], timeout)
+                }
+            };
+
+            match records {
+                Ok(records) => {
+                    if let Some(lines) = pick_best(&records, title, artist, duration) {
+                        return FetchOutcome::Found(lines);
+                    }
+                }
+                Err(e) => network_error = Some(e),
             }
-            Err(e) => had_network_error = Some(e),
         }
 
-        if let Some(err) = had_network_error {
-            FetchOutcome::NetworkError(err)
-        } else {
-            FetchOutcome::NotFound
+        match network_error {
+            Some(err) => FetchOutcome::NetworkError(err),
+            None => FetchOutcome::NotFound,
         }
     }
 
@@ -120,11 +120,13 @@ impl Client {
         &self,
         url: &str,
         params: &[(&str, String)],
+        timeout: Duration,
     ) -> Result<Option<LrcRecord>, String> {
         let mut req = self.agent.get(url).header("User-Agent", USER_AGENT);
         for (k, v) in params {
             req = req.query(*k, v);
         }
+        let req = req.config().timeout_global(Some(timeout)).build();
         let mut resp = req.call().map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         if status == 404 {
@@ -141,11 +143,17 @@ impl Client {
         Ok(Some(rec))
     }
 
-    fn request_many(&self, url: &str, params: &[(&str, String)]) -> Result<Vec<LrcRecord>, String> {
+    fn request_many(
+        &self,
+        url: &str,
+        params: &[(&str, String)],
+        timeout: Duration,
+    ) -> Result<Vec<LrcRecord>, String> {
         let mut req = self.agent.get(url).header("User-Agent", USER_AGENT);
         for (k, v) in params {
             req = req.query(*k, v);
         }
+        let req = req.config().timeout_global(Some(timeout)).build();
         let mut resp = req.call().map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         if status == 404 {
@@ -191,7 +199,7 @@ fn is_combining_mark(c: char) -> bool {
     matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
 }
 
-fn artist_matches(found: &str, wanted: &str) -> bool {
+pub fn artist_matches(found: &str, wanted: &str) -> bool {
     let f = fold(found);
     let w = fold(wanted);
     if w.is_empty() {
@@ -217,7 +225,7 @@ fn pick_best(
     wanted_artist: &str,
     wanted_duration: Duration,
 ) -> Option<Vec<Line>> {
-    let want_t = fold(wanted_title);
+    let want_t = match_key(wanted_title);
     let want_secs = if wanted_duration.is_zero() {
         None
     } else {
@@ -233,7 +241,7 @@ fn pick_best(
         let Some(raw_lrc) = rec.synced_lyrics.as_deref() else {
             continue;
         };
-        if fold(&rec.track_name) != want_t {
+        if match_key(&rec.track_name) != want_t {
             continue;
         }
         if !artist_matches(&rec.artist_name, wanted_artist) {

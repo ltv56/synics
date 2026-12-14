@@ -4,6 +4,7 @@ mod lrc;
 mod lrclib;
 mod overlay;
 mod smtc;
+mod title;
 mod tray;
 
 use std::process::ExitCode;
