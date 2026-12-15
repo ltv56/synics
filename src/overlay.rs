@@ -572,7 +572,7 @@ fn on_tray_menu(hwnd: HWND, state: &WindowState) {
             set_click_through(hwnd, !allow);
         }
         Ok(Some(tray::Command::Settings)) => {
-            if let Err(e) = timing_window::open() {
+            if let Err(e) = timing_window::open(state.commands.clone()) {
                 eprintln!("timing window failed: {e}");
             }
         }

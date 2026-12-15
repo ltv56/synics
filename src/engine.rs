@@ -57,11 +57,16 @@ pub struct TimingView {
     pub state: TimingState,
     pub title: String,
     pub artist: String,
+    /// The player's app id, as Windows names it.
+    pub app: String,
     /// A browser can be listened to; other players have no measured shift.
     pub browser: bool,
     pub auto_ms: Option<i64>,
     pub manual_ms: i64,
     pub total_ms: i64,
+    /// The line on the bar now and the one after it; empty when the bar shows nothing.
+    pub line: String,
+    pub next_line: String,
 }
 
 /// What the user asks of the engine while it runs.
@@ -69,6 +74,8 @@ pub struct TimingView {
 pub enum Command {
     /// Move the hand shift by this many ms; positive shows lyrics earlier.
     Nudge(i64),
+    /// Drop the hand shift of this song; the measured shift stays.
+    ResetManual,
 }
 
 /// The parts of the lyric shift for one song. Positive values show lyrics earlier.
@@ -100,6 +107,7 @@ impl Timing {
     fn apply(&mut self, command: Command) {
         match command {
             Command::Nudge(by) => self.nudge(by),
+            Command::ResetManual => self.set_manual(0),
         }
     }
 }
@@ -293,7 +301,14 @@ fn timing_view(
     no_lyrics: bool,
     listening: bool,
     timing: &Timing,
+    display: &DisplayState,
 ) -> TimingView {
+    let (line, next_line) = match display {
+        DisplayState::Lines { primary, secondary } => {
+            (primary.clone(), secondary.clone().unwrap_or_default())
+        }
+        DisplayState::Hidden => Default::default(),
+    };
     let state = match key {
         None => TimingState::Nothing,
         Some(_) if lyrics.is_some() && listening => TimingState::Listening,
@@ -305,10 +320,13 @@ fn timing_view(
         state,
         title: key.map(|k| k.title.clone()).unwrap_or_default(),
         artist: key.map(|k| k.artist.clone()).unwrap_or_default(),
+        app: key.map(|k| k.app.clone()).unwrap_or_default(),
         browser: key.is_some_and(|k| capture::browser_exe(&k.app).is_some()),
         auto_ms: timing.auto_ms,
         manual_ms: timing.manual_ms,
         total_ms: timing.total(),
+        line,
+        next_line,
     }
 }
 
@@ -587,6 +605,7 @@ where
             no_lyrics,
             align.is_some(),
             &timing,
+            &last_display,
         );
         if last_view.as_ref() != Some(&view) {
             last_view = Some(view.clone());
@@ -619,7 +638,14 @@ mod tests {
 
     #[test]
     fn view_without_a_song_is_nothing() {
-        let v = timing_view(None, None, false, false, &Timing::default());
+        let v = timing_view(
+            None,
+            None,
+            false,
+            false,
+            &Timing::default(),
+            &DisplayState::Hidden,
+        );
         assert_eq!(v.state, TimingState::Nothing);
         assert_eq!(v.title, "");
     }
@@ -628,13 +654,13 @@ mod tests {
     fn view_waits_for_lyrics_then_says_none_found() {
         let key = song("Spotify.exe");
         let t = Timing::default();
-        let wait = timing_view(Some(&key), None, false, false, &t);
+        let wait = timing_view(Some(&key), None, false, false, &t, &DisplayState::Hidden);
         assert_eq!(wait.state, TimingState::Loading);
         assert_eq!(
             (wait.title.as_str(), wait.artist.as_str()),
             ("Chờ chút", "Ngọt")
         );
-        let none = timing_view(Some(&key), None, true, false, &t);
+        let none = timing_view(Some(&key), None, true, false, &t, &DisplayState::Hidden);
         assert_eq!(none.state, TimingState::NoLyrics);
     }
 
@@ -643,11 +669,45 @@ mod tests {
         let key = song("Chrome");
         let lines = some_lines();
         let t = Timing::default();
-        let ready = timing_view(Some(&key), Some(&lines), false, false, &t);
+        let ready = timing_view(
+            Some(&key),
+            Some(&lines),
+            false,
+            false,
+            &t,
+            &DisplayState::Hidden,
+        );
         assert_eq!(ready.state, TimingState::Ready);
         assert!(ready.browser);
-        let listening = timing_view(Some(&key), Some(&lines), false, true, &t);
+        let listening = timing_view(
+            Some(&key),
+            Some(&lines),
+            false,
+            true,
+            &t,
+            &DisplayState::Hidden,
+        );
         assert_eq!(listening.state, TimingState::Listening);
+    }
+
+    #[test]
+    fn view_carries_the_lines_on_the_bar() {
+        let shown = DisplayState::Lines {
+            primary: "la la".into(),
+            secondary: Some("li li".into()),
+        };
+        let key = song("Chrome");
+        let v = timing_view(Some(&key), None, false, false, &Timing::default(), &shown);
+        assert_eq!((v.line.as_str(), v.next_line.as_str()), ("la la", "li li"));
+        let v = timing_view(
+            Some(&key),
+            None,
+            false,
+            false,
+            &Timing::default(),
+            &DisplayState::Hidden,
+        );
+        assert_eq!((v.line.as_str(), v.next_line.as_str()), ("", ""));
     }
 
     #[test]
@@ -658,9 +718,23 @@ mod tests {
             manual_ms: 500,
             auto_ms: Some(-2000),
         };
-        let v = timing_view(Some(&song("Spotify.exe")), Some(&lines), false, false, &t);
+        let v = timing_view(
+            Some(&song("Spotify.exe")),
+            Some(&lines),
+            false,
+            false,
+            &t,
+            &DisplayState::Hidden,
+        );
         assert!(!v.browser);
-        let v = timing_view(Some(&song("Chrome")), Some(&lines), false, false, &t);
+        let v = timing_view(
+            Some(&song("Chrome")),
+            Some(&lines),
+            false,
+            false,
+            &t,
+            &DisplayState::Hidden,
+        );
         assert_eq!(
             (v.auto_ms, v.manual_ms, v.total_ms),
             (Some(-2000), 500, -1400)
@@ -805,6 +879,18 @@ mod tests {
         assert_eq!(t.manual_ms, -MAX_MANUAL_MS);
         t.set_manual(0);
         assert_eq!(t.manual_ms, 0);
+    }
+
+    #[test]
+    fn reset_drops_only_the_hand_shift() {
+        let mut t = Timing {
+            global_ms: 100,
+            manual_ms: 1_500,
+            auto_ms: Some(-2_000),
+        };
+        t.apply(Command::ResetManual);
+        assert_eq!(t.manual_ms, 0);
+        assert_eq!((t.global_ms, t.auto_ms), (100, Some(-2_000)));
     }
 
     #[test]

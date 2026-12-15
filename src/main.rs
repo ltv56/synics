@@ -7,6 +7,7 @@ mod offset;
 mod overlay;
 mod shazam;
 mod smtc;
+mod timing_layout;
 mod timing_window;
 mod title;
 mod tray;

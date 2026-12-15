@@ -70,12 +70,19 @@ Check:
 
 ## Timing window ("Settings…" in the tray menu)
 
-Slice 2a shows the numbers as plain text; the drawn window comes next.
+Drawn like the mock (https://claude.ai/artifact/Ps8VDxrFW3fmDGMqsT8kPh): cards, a big number, four step buttons, Reset.
+Slider, typed number, "Sync to a line" and "Listen again" are not there yet.
 
-1. Play a Spotify song, tray icon → right-click → "Settings…": a window opens with song, artist, `lyrics ready`,
-   `By hand: +0.0 s`, `Total: +0.0 s` (no "Auto-aligned" row for Spotify).
-2. Press Ctrl+Alt+→ twice with the window open: `By hand` and `Total` become `+1.0 s` without reopening it.
-3. Click "Settings…" again: the same window comes to the front (no second window). Close it and reopen: works.
-4. Play a browser video: an "Auto-aligned" row appears (`not yet`, then the measured value) and the state says
-   `listening to measure the timing…` while it listens.
-5. Change track or stop the player: the window follows (`looking for lyrics…`, `no synced lyrics found`, `Nothing is playing.`).
+1. Play a Spotify song, tray icon → right-click → "Settings…": the window shows the song, a "Spotify" chip, the
+   line on the bar and the next one, `0.0 s`, "On time", the buttons −0.5 −0.1 +0.1 +0.5 and Reset. No "Auto-aligned" row and no Total.
+2. Click +0.5 twice: the number becomes `+1.0 s`, "1.0 s earlier", and the lyrics on the bar come earlier at once.
+   Ctrl+Alt+→ does the same while the window is open. `offsets.json` gets the song entry about half a second later.
+3. Reset: back to `0.0 s`, "On time", the entry is gone from `offsets.json`.
+4. Hover a button: it turns blue-ish; hold the mouse down, move off the button and release: nothing happens.
+5. "Settings…" again: the same window comes to the front, no second window. Close it and reopen: works.
+6. Browser video: a chip with the browser name, an "Auto-aligned … later/earlier" row (green value; `Not aligned yet`
+   if listening failed), and `Total` next to Reset. While it listens: "Listening to Chrome…", buttons dimmed, a note instead of Reset.
+7. Change track or stop the player: the window follows (`Looking for lyrics…`, `Timing needs lyrics.`, `Nothing is playing`);
+   the buttons are dimmed and do nothing.
+8. Windows Settings → Personalization → Colors → app mode Light/Dark: the window and its title bar switch without a restart.
+9. Move the window to a monitor with another scale (not tested before): text stays sharp and the buttons still hit.
