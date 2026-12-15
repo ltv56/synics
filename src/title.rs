@@ -135,7 +135,8 @@ fn parts(segment: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let part = trim_part(&cut_feat(raw));
-        if part.is_empty() || has_word(&part, NOISE) {
+        // streaming titles end with "- From <film or show>"
+        if part.is_empty() || has_word(&part, NOISE) || fold(&part).starts_with("from ") {
             continue;
         }
         match out.last_mut() {
@@ -367,6 +368,18 @@ mod tests {
         );
         assert!(
             got.contains(&("MAYDAYs".into(), "Phép Màu".into())),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_from_tail_on_a_streaming_title_is_dropped() {
+        let got = candidates(
+            "Ánh Nắng Của Anh - From “Chờ Em Đến Ngày Mai” Original Motion Picture Soundtrack",
+            "Đức Phúc",
+        );
+        assert!(
+            got.contains(&("Đức Phúc".into(), "Ánh Nắng Của Anh".into())),
             "{got:?}"
         );
     }
