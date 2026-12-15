@@ -10,6 +10,10 @@ const USER_AGENT: &str = "synics/0.1.0 (https://github.com/ltv56/synics)";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_BUDGET: Duration = Duration::from_secs(10);
 const MAX_DURATION_DIFF_SECS: f64 = 5.0;
+// a music video can carry an intro, outro or talking on top of the song, never less of it
+const MAX_EXTRA_VIDEO_SECS: f64 = 60.0;
+// uploads of one song cut or stamp the first line a little differently
+const SAME_START: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum FetchOutcome {
@@ -232,7 +236,7 @@ fn pick_best(
         Some(wanted_duration.as_secs_f64())
     };
 
-    let mut best: Option<(f64, Vec<Line>)> = None;
+    let mut accepted: Vec<(f64, Vec<Line>)> = Vec::new();
 
     for rec in records {
         if rec.instrumental {
@@ -253,11 +257,10 @@ fn pick_best(
             rec.duration.filter(|d| d.is_finite() && *d > 0.0),
         ) {
             (Some(w), Some(c)) => {
-                let d = (c - w).abs();
-                if d > MAX_DURATION_DIFF_SECS {
+                if c - w > MAX_DURATION_DIFF_SECS || w - c > MAX_EXTRA_VIDEO_SECS {
                     continue;
                 }
-                d
+                (c - w).abs()
             }
             // missing duration ranks behind timed matches
             _ => 999.0,
@@ -268,12 +271,32 @@ fn pick_best(
             continue;
         }
 
-        if best.as_ref().is_none_or(|(best_diff, _)| diff < *best_diff) {
-            best = Some((diff, lines));
-        }
+        accepted.push((diff, lines));
     }
 
-    best.map(|(_, lines)| lines)
+    // a record that fits the video length beats one that leaves part of the video unexplained
+    if accepted.iter().any(|(d, _)| *d <= MAX_DURATION_DIFF_SECS) {
+        accepted.retain(|(d, _)| *d <= MAX_DURATION_DIFF_SECS);
+    }
+
+    // the version most uploads agree on, then the closest length: a stray upload can be mis-stamped
+    let starts: Vec<Option<Duration>> = accepted.iter().map(|(_, l)| first_sung(l)).collect();
+    let agreeing = |i: usize| {
+        starts
+            .iter()
+            .filter(|s| matches!((s, starts[i]), (Some(a), Some(b)) if a.abs_diff(b) <= SAME_START))
+            .count()
+    };
+    let best = (0..accepted.len()).max_by(|&a, &b| {
+        agreeing(a)
+            .cmp(&agreeing(b))
+            .then(accepted[b].0.total_cmp(&accepted[a].0))
+    })?;
+    Some(accepted.swap_remove(best).1)
+}
+
+fn first_sung(lines: &[Line]) -> Option<Duration> {
+    lines.iter().find(|l| !l.text.is_empty()).map(|l| l.time)
 }
 
 #[cfg(test)]
@@ -341,6 +364,64 @@ mod tests {
         )
         .expect("should pick timed match within 5s");
         assert_eq!(picked[2].text, "Dòng ba");
+    }
+
+    fn record(duration: f64, first_line: &str) -> LrcRecord {
+        LrcRecord {
+            track_name: "Thành Đô".into(),
+            artist_name: "GUrbane".into(),
+            duration: Some(duration),
+            instrumental: false,
+            synced_lyrics: Some(format!(
+                "[{first_line}]Dòng một\n[01:30.00]Dòng hai\n[04:00.00]Dòng ba\n"
+            )),
+        }
+    }
+
+    #[test]
+    fn prefers_the_first_line_most_records_agree_on() {
+        // the closest length is the odd one out
+        let records = vec![
+            record(302.0, "00:00.00"),
+            record(303.0, "00:23.90"),
+            record(304.0, "00:23.95"),
+        ];
+        let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(302)).unwrap();
+        assert_eq!(picked[0].time, Duration::from_millis(23_900));
+    }
+
+    #[test]
+    fn without_any_agreement_the_closest_length_wins() {
+        let records = vec![record(304.0, "00:10.00"), record(302.0, "00:30.00")];
+        let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(302)).unwrap();
+        assert_eq!(picked[0].time, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn video_longer_than_the_record_still_finds_it() {
+        // music video with an intro or outro on top of the song
+        let records = vec![record(218.0, "00:15.00")];
+        let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(268)).unwrap();
+        assert_eq!(picked[0].time, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_record_near_the_video_length_beats_a_shorter_one() {
+        let records = vec![record(218.0, "00:15.00"), record(266.0, "00:40.00")];
+        let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(268)).unwrap();
+        assert_eq!(picked[0].time, Duration::from_secs(40));
+    }
+
+    #[test]
+    fn a_record_far_shorter_than_the_video_is_another_song_or_cut() {
+        let records = vec![record(100.0, "00:05.00")];
+        assert!(pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(268)).is_none());
+    }
+
+    #[test]
+    fn a_record_longer_than_the_video_is_rejected() {
+        let records = vec![record(300.0, "00:15.00")];
+        assert!(pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(268)).is_none());
     }
 
     #[test]
