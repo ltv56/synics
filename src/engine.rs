@@ -132,10 +132,19 @@ fn lyric_position(pos: Duration, shift_ms: i64) -> Duration {
     }
 }
 
+// "(feat. X)" is written differently by Shazam and by lyric sites
+fn without_tags(name: &str) -> &str {
+    let head = name.split(['(', '[']).next().unwrap_or(name).trim();
+    if head.is_empty() { name } else { head }
+}
+
 /// The shift (positive = lyrics earlier) that Shazam's answer implies, if it is the song we have lyrics for.
 fn shift_from(found: &shazam::Found, track_name: &str, video_pos: Duration) -> Result<i64, String> {
-    if !lrclib::same_name(&found.title, track_name) {
-        return Err(format!("heard \"{}\", not this song", found.title));
+    if !lrclib::same_name(without_tags(&found.title), without_tags(track_name)) {
+        return Err(format!(
+            "heard \"{}\", lyrics are for \"{track_name}\"",
+            found.title
+        ));
     }
     lead_from(video_pos, found.offset)
         .map(|lead| -lead)
@@ -485,6 +494,20 @@ mod tests {
             secs(40),
         );
         assert_eq!(shift, Ok(-27_500));
+    }
+
+    #[test]
+    fn a_featuring_tag_written_differently_is_still_the_same_song() {
+        let shift = shift_from(
+            &found("chờ chút... (feat. CONGB)", 12.5),
+            "chờ chút... (cùng với CONGB)",
+            secs(40),
+        );
+        assert_eq!(shift, Ok(-27_500));
+        // only a tag on one side
+        assert!(shift_from(&found("Song [Remix]", 1.0), "Song", secs(5)).is_ok());
+        // a name that is nothing but a tag is not reduced to nothing
+        assert!(shift_from(&found("(Intro)", 1.0), "(Outro)", secs(5)).is_err());
     }
 
     #[test]
