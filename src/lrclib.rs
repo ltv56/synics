@@ -262,7 +262,7 @@ fn pick_best(
         let Some(raw_lrc) = rec.synced_lyrics.as_deref() else {
             continue;
         };
-        if match_key(&rec.track_name) != want_t {
+        if !title_matches(rec, &want_t) {
             continue;
         }
         if !artist_matches(&rec.artist_name, wanted_artist) {
@@ -317,6 +317,28 @@ fn pick_best(
             .then(accepted[b].0.total_cmp(&accepted[a].0))
     })?;
     Some(accepted.swap_remove(best).1)
+}
+
+// a video title may end with a credited name the record keeps in a "(feat. X)" tag or in its artist
+const MAX_TACKED_WORDS: usize = 3;
+
+/// The record is this song: same name, or the wanted name is the record's plus a name the record credits.
+fn title_matches(rec: &LrcRecord, want_key: &str) -> bool {
+    let key = match_key(&rec.track_name);
+    if key == want_key {
+        return true;
+    }
+    let Some(rest) = want_key
+        .strip_prefix(&key)
+        .and_then(|r| r.strip_prefix(' '))
+    else {
+        return false;
+    };
+    if key.is_empty() || rest.split(' ').count() > MAX_TACKED_WORDS {
+        return false;
+    }
+    let credits = format!(" {} {} ", fold(&rec.track_name), fold(&rec.artist_name));
+    credits.contains(&format!(" {rest} "))
 }
 
 fn first_sung(lines: &[Line]) -> Option<Duration> {
@@ -389,6 +411,45 @@ mod tests {
         .expect("should pick timed match within 5s");
         assert_eq!(picked.lines[2].text, "Dòng ba");
         assert_eq!(picked.track_name, "Nơi Này Có Anh");
+    }
+
+    fn named(track: &str, artist: &str, duration: f64) -> LrcRecord {
+        LrcRecord {
+            track_name: track.into(),
+            artist_name: artist.into(),
+            duration: Some(duration),
+            instrumental: false,
+            synced_lyrics: Some(sample_lrc()),
+        }
+    }
+
+    #[test]
+    fn a_video_title_with_the_featured_name_tacked_on_finds_the_record() {
+        // the video says "chờ chút... CONGB", the record says "chờ chút... (feat. CONGB)"
+        let records = vec![named(
+            "chờ chút... (feat. CONGB)",
+            "TINH HÀ \"SAY HI\"",
+            217.0,
+        )];
+        let picked = pick_best(
+            &records,
+            "chờ chút... CONGB",
+            "TINH HÀ SAY HI",
+            Duration::from_secs(217),
+        );
+        assert!(picked.is_some());
+    }
+
+    #[test]
+    fn extra_words_in_the_title_that_the_record_never_mentions_are_another_song() {
+        let records = vec![named("chờ chút...", "TINH HÀ \"SAY HI\"", 217.0)];
+        let picked = pick_best(
+            &records,
+            "chờ chút... remix lofi",
+            "TINH HÀ SAY HI",
+            Duration::from_secs(217),
+        );
+        assert!(picked.is_none());
     }
 
     fn record(duration: f64, first_line: &str) -> LrcRecord {
