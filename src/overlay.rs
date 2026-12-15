@@ -52,7 +52,7 @@ use windows::core::{Result, w};
 
 use crate::config::{self, Config};
 use crate::engine::{self, Command, DisplayState, Event};
-use crate::tray;
+use crate::{timing_window, tray};
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 
@@ -571,6 +571,11 @@ fn on_tray_menu(hwnd: HWND, state: &WindowState) {
             }
             set_click_through(hwnd, !allow);
         }
+        Ok(Some(tray::Command::Settings)) => {
+            if let Err(e) = timing_window::open() {
+                eprintln!("timing window failed: {e}");
+            }
+        }
         Ok(Some(tray::Command::Quit)) => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -913,6 +918,7 @@ fn run_inner() -> Result<()> {
                     }
                     post(WM_APP_UPDATE);
                 }
+                Event::Timing(view) => timing_window::publish(view),
             },
             engine_commands,
         );

@@ -67,3 +67,15 @@ Check:
 4. Seek or pause while it listens: `playback jumped while listening`, nothing saved.
 5. Put the song in `offsets.json`: it is still listened to, and the hand value is added to the measured one.
 6. Delete the entry from `auto-offsets.json` to measure again. A file that isn't valid JSON is left alone (nothing is saved over it).
+
+## Timing window ("Settings…" in the tray menu)
+
+Slice 2a shows the numbers as plain text; the drawn window comes next.
+
+1. Play a Spotify song, tray icon → right-click → "Settings…": a window opens with song, artist, `lyrics ready`,
+   `By hand: +0.0 s`, `Total: +0.0 s` (no "Auto-aligned" row for Spotify).
+2. Press Ctrl+Alt+→ twice with the window open: `By hand` and `Total` become `+1.0 s` without reopening it.
+3. Click "Settings…" again: the same window comes to the front (no second window). Close it and reopen: works.
+4. Play a browser video: an "Auto-aligned" row appears (`not yet`, then the measured value) and the state says
+   `listening to measure the timing…` while it listens.
+5. Change track or stop the player: the window follows (`looking for lyrics…`, `no synced lyrics found`, `Nothing is playing.`).

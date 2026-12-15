@@ -7,6 +7,7 @@ mod offset;
 mod overlay;
 mod shazam;
 mod smtc;
+mod timing_window;
 mod title;
 mod tray;
 
@@ -104,7 +105,7 @@ fn console() -> windows::core::Result<()> {
                     println!("  {next}");
                 }
             }
-            Event::Display(DisplayState::Hidden) => {}
+            Event::Display(DisplayState::Hidden) | Event::Timing(_) => {}
         },
         commands,
     )

@@ -24,6 +24,7 @@ pub enum Command {
     ToggleBar = 1,
     ToggleClickThrough = 2,
     Quit = 3,
+    Settings = 4,
 }
 
 /// Cut `text` to what the tooltip holds, without splitting a character.
@@ -99,6 +100,7 @@ pub fn menu(hwnd: HWND, bar_hidden: bool, click_through: bool) -> Result<Option<
                 w!("Click through"),
             )?;
             AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            item(Default::default(), Command::Settings, w!("Settings…"))?;
             item(Default::default(), Command::Quit, w!("Quit"))?;
 
             let mut at = POINT::default();
@@ -121,6 +123,7 @@ pub fn menu(hwnd: HWND, bar_hidden: bool, click_through: bool) -> Result<Option<
         Ok([
             Command::ToggleBar,
             Command::ToggleClickThrough,
+            Command::Settings,
             Command::Quit,
         ]
         .into_iter()

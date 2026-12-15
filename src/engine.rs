@@ -38,6 +38,30 @@ pub enum Event {
     TrackChanged { title: String, artist: String },
     LyricsStatus(String),
     Display(DisplayState),
+    Timing(TimingView),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingState {
+    Nothing,
+    Loading,
+    NoLyrics,
+    /// Listening to the browser to measure the shift.
+    Listening,
+    Ready,
+}
+
+/// What the timing window shows about the playing song.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimingView {
+    pub state: TimingState,
+    pub title: String,
+    pub artist: String,
+    /// A browser can be listened to; other players have no measured shift.
+    pub browser: bool,
+    pub auto_ms: Option<i64>,
+    pub manual_ms: i64,
+    pub total_ms: i64,
 }
 
 /// What the user asks of the engine while it runs.
@@ -263,6 +287,31 @@ struct Align {
     busy: bool,
 }
 
+fn timing_view(
+    key: Option<&TrackKey>,
+    lyrics: Option<&[lrc::Line]>,
+    no_lyrics: bool,
+    listening: bool,
+    timing: &Timing,
+) -> TimingView {
+    let state = match key {
+        None => TimingState::Nothing,
+        Some(_) if lyrics.is_some() && listening => TimingState::Listening,
+        Some(_) if lyrics.is_some() => TimingState::Ready,
+        Some(_) if no_lyrics => TimingState::NoLyrics,
+        Some(_) => TimingState::Loading,
+    };
+    TimingView {
+        state,
+        title: key.map(|k| k.title.clone()).unwrap_or_default(),
+        artist: key.map(|k| k.artist.clone()).unwrap_or_default(),
+        browser: key.is_some_and(|k| capture::browser_exe(&k.app).is_some()),
+        auto_ms: timing.auto_ms,
+        manual_ms: timing.manual_ms,
+        total_ms: timing.total(),
+    }
+}
+
 fn compute_display(
     key: Option<&TrackKey>,
     clock: Option<&Clock>,
@@ -329,7 +378,10 @@ where
     // a saved measurement for this song means no listening
     let mut may_align = false;
     let mut align: Option<Align> = None;
+    // the lookup for this song ended with nothing
+    let mut no_lyrics = false;
     let mut last_display = DisplayState::Hidden;
+    let mut last_view: Option<TimingView> = None;
     let mut last_poll: Option<Instant> = None;
     let mut smtc_errors = 0u32;
 
@@ -367,6 +419,7 @@ where
                                 current_key = Some(key.clone());
                                 clock = Some(Clock::new(track));
                                 lyrics = None;
+                                no_lyrics = false;
                                 align = None;
                                 // read on each new track, so a hand edit needs no restart
                                 let offsets = Offsets::load();
@@ -387,6 +440,7 @@ where
                                 may_align = measured.is_none();
 
                                 if track.duration >= VIDEO_MAX_DURATION {
+                                    no_lyrics = true;
                                     on_event(Event::LyricsStatus(
                                         "skipped: video-length timeline".into(),
                                     ));
@@ -442,9 +496,11 @@ where
                     }
                 }
                 lrclib::FetchOutcome::NotFound => {
+                    no_lyrics = true;
                     on_event(Event::LyricsStatus("no synced lyrics found".into()));
                 }
                 lrclib::FetchOutcome::NetworkError(err) => {
+                    no_lyrics = true;
                     on_event(Event::LyricsStatus(format!("lyrics fetch failed: {err}")));
                 }
             }
@@ -525,6 +581,18 @@ where
             on_event(Event::Display(display));
         }
 
+        let view = timing_view(
+            current_key.as_ref(),
+            lyrics.as_deref(),
+            no_lyrics,
+            align.is_some(),
+            &timing,
+        );
+        if last_view.as_ref() != Some(&view) {
+            last_view = Some(view.clone());
+            on_event(Event::Timing(view));
+        }
+
         sleep(TICK);
     }
 }
@@ -532,6 +600,72 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn song(app: &str) -> TrackKey {
+        TrackKey {
+            app: app.into(),
+            title: "Chờ chút".into(),
+            artist: "Ngọt".into(),
+            duration: Duration::from_secs(200),
+        }
+    }
+
+    fn some_lines() -> Vec<lrc::Line> {
+        vec![lrc::Line {
+            time: Duration::from_secs(1),
+            text: "la".into(),
+        }]
+    }
+
+    #[test]
+    fn view_without_a_song_is_nothing() {
+        let v = timing_view(None, None, false, false, &Timing::default());
+        assert_eq!(v.state, TimingState::Nothing);
+        assert_eq!(v.title, "");
+    }
+
+    #[test]
+    fn view_waits_for_lyrics_then_says_none_found() {
+        let key = song("Spotify.exe");
+        let t = Timing::default();
+        let wait = timing_view(Some(&key), None, false, false, &t);
+        assert_eq!(wait.state, TimingState::Loading);
+        assert_eq!(
+            (wait.title.as_str(), wait.artist.as_str()),
+            ("Chờ chút", "Ngọt")
+        );
+        let none = timing_view(Some(&key), None, true, false, &t);
+        assert_eq!(none.state, TimingState::NoLyrics);
+    }
+
+    #[test]
+    fn view_is_ready_with_lyrics_and_listening_only_while_aligning() {
+        let key = song("Chrome");
+        let lines = some_lines();
+        let t = Timing::default();
+        let ready = timing_view(Some(&key), Some(&lines), false, false, &t);
+        assert_eq!(ready.state, TimingState::Ready);
+        assert!(ready.browser);
+        let listening = timing_view(Some(&key), Some(&lines), false, true, &t);
+        assert_eq!(listening.state, TimingState::Listening);
+    }
+
+    #[test]
+    fn view_only_a_browser_has_a_measured_shift_row() {
+        let lines = some_lines();
+        let t = Timing {
+            global_ms: 100,
+            manual_ms: 500,
+            auto_ms: Some(-2000),
+        };
+        let v = timing_view(Some(&song("Spotify.exe")), Some(&lines), false, false, &t);
+        assert!(!v.browser);
+        let v = timing_view(Some(&song("Chrome")), Some(&lines), false, false, &t);
+        assert_eq!(
+            (v.auto_ms, v.manual_ms, v.total_ms),
+            (Some(-2000), 500, -1400)
+        );
+    }
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
