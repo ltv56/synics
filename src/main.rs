@@ -5,6 +5,7 @@ mod lrc;
 mod lrclib;
 mod offset;
 mod overlay;
+mod shazam;
 mod smtc;
 mod title;
 mod tray;
@@ -40,9 +41,10 @@ fn main() -> ExitCode {
             }
         },
         Some("--capture") => capture_cli(),
+        Some("--shazam") => shazam_cli(),
         _ => {
             eprintln!(
-                "usage: synics [--console | --probe | --capture <secs> <out.wav> [browser.exe]]"
+                "usage: synics [--console | --probe | --capture <secs> <out.wav> [browser.exe] | --shazam <clip.wav> [--sig]]"
             );
             ExitCode::from(2)
         }
@@ -159,6 +161,48 @@ fn capture_cli() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("cannot write {path}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn shazam_cli() -> ExitCode {
+    let Some(path) = std::env::args().nth(2) else {
+        eprintln!("usage: synics --shazam <clip.wav>");
+        return ExitCode::from(2);
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("cannot read {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let samples = match shazam::read_wav(&bytes) {
+        Ok(samples) => samples,
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if std::env::args().nth(3).as_deref() == Some("--sig") {
+        println!("{}", shazam::signature_uri(&samples));
+        return ExitCode::SUCCESS;
+    }
+    match shazam::recognise(&samples) {
+        shazam::Outcome::Found(f) => {
+            println!(
+                "{} - {} (clip starts {:.2} s into the song)",
+                f.title, f.artist, f.offset
+            );
+            ExitCode::SUCCESS
+        }
+        shazam::Outcome::NoMatch => {
+            println!("no match");
+            ExitCode::SUCCESS
+        }
+        shazam::Outcome::Error(e) => {
+            eprintln!("Shazam lookup failed: {e}");
             ExitCode::FAILURE
         }
     }

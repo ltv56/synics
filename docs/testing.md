@@ -27,3 +27,14 @@ Firefox, Brave, Opera, Vivaldi that is running.
 
 Check: play a video in the browser and Spotify at the same time, run `synics --capture 6 clip.wav`, open `clip.wav`:
 only the video is heard. With nothing playing the file is short or silent and the command still exits 0.
+
+## Recognising a clip with Shazam
+
+`synics --shazam <clip.wav>` builds Shazam's signature of a 16 kHz mono wav (what `--capture` writes), asks
+Shazam and prints `title - artist (clip starts N s into the song)`. `--shazam <clip.wav> --sig` only prints the
+signature (no network). It needs the internet; Shazam's endpoint is unofficial and answers HTTP 429 when asked
+too often, so wait a minute and retry.
+
+Check: play a music video in the browser, run `synics --capture 10 clip.wav`, then `synics --shazam clip.wav`.
+The song matches the video and the offset is where the clip began inside the song (video position minus lead-in).
+Silence prints `no match`; no internet prints `Shazam lookup failed`.
