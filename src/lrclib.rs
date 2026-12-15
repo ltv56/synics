@@ -15,9 +15,16 @@ const MAX_EXTRA_VIDEO_SECS: f64 = 60.0;
 // uploads of one song cut or stamp the first line a little differently
 const SAME_START: Duration = Duration::from_secs(1);
 
+/// The lyric record that was chosen.
+#[derive(Debug)]
+pub struct Lyrics {
+    pub lines: Vec<Line>,
+    pub track_name: String,
+}
+
 #[derive(Debug)]
 pub enum FetchOutcome {
-    Found(Vec<Line>),
+    Found(Lyrics),
     NotFound,
     NetworkError(String),
 }
@@ -106,8 +113,8 @@ impl Client {
 
             match records {
                 Ok(records) => {
-                    if let Some(lines) = pick_best(&records, title, artist, duration) {
-                        return FetchOutcome::Found(lines);
+                    if let Some(lyrics) = pick_best(&records, title, artist, duration) {
+                        return FetchOutcome::Found(lyrics);
                     }
                 }
                 Err(e) => network_error = Some(e),
@@ -238,7 +245,7 @@ fn pick_best(
     wanted_title: &str,
     wanted_artist: &str,
     wanted_duration: Duration,
-) -> Option<Vec<Line>> {
+) -> Option<Lyrics> {
     let want_t = match_key(wanted_title);
     let want_secs = if wanted_duration.is_zero() {
         None
@@ -246,7 +253,7 @@ fn pick_best(
         Some(wanted_duration.as_secs_f64())
     };
 
-    let mut accepted: Vec<(f64, Vec<Line>)> = Vec::new();
+    let mut accepted: Vec<(f64, Lyrics)> = Vec::new();
 
     for rec in records {
         if rec.instrumental {
@@ -281,7 +288,13 @@ fn pick_best(
             continue;
         }
 
-        accepted.push((diff, lines));
+        accepted.push((
+            diff,
+            Lyrics {
+                lines,
+                track_name: rec.track_name.clone(),
+            },
+        ));
     }
 
     // a record that fits the video length beats one that leaves part of the video unexplained
@@ -290,7 +303,8 @@ fn pick_best(
     }
 
     // the version most uploads agree on, then the closest length: a stray upload can be mis-stamped
-    let starts: Vec<Option<Duration>> = accepted.iter().map(|(_, l)| first_sung(l)).collect();
+    let starts: Vec<Option<Duration>> =
+        accepted.iter().map(|(_, l)| first_sung(&l.lines)).collect();
     let agreeing = |i: usize| {
         starts
             .iter()
@@ -373,7 +387,8 @@ mod tests {
             Duration::from_secs(180),
         )
         .expect("should pick timed match within 5s");
-        assert_eq!(picked[2].text, "Dòng ba");
+        assert_eq!(picked.lines[2].text, "Dòng ba");
+        assert_eq!(picked.track_name, "Nơi Này Có Anh");
     }
 
     fn record(duration: f64, first_line: &str) -> LrcRecord {
@@ -397,14 +412,14 @@ mod tests {
             record(304.0, "00:23.95"),
         ];
         let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(302)).unwrap();
-        assert_eq!(picked[0].time, Duration::from_millis(23_900));
+        assert_eq!(picked.lines[0].time, Duration::from_millis(23_900));
     }
 
     #[test]
     fn without_any_agreement_the_closest_length_wins() {
         let records = vec![record(304.0, "00:10.00"), record(302.0, "00:30.00")];
         let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(302)).unwrap();
-        assert_eq!(picked[0].time, Duration::from_secs(30));
+        assert_eq!(picked.lines[0].time, Duration::from_secs(30));
     }
 
     #[test]
@@ -412,14 +427,14 @@ mod tests {
         // music video with an intro or outro on top of the song
         let records = vec![record(218.0, "00:15.00")];
         let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(268)).unwrap();
-        assert_eq!(picked[0].time, Duration::from_secs(15));
+        assert_eq!(picked.lines[0].time, Duration::from_secs(15));
     }
 
     #[test]
     fn a_record_near_the_video_length_beats_a_shorter_one() {
         let records = vec![record(218.0, "00:15.00"), record(266.0, "00:40.00")];
         let picked = pick_best(&records, "Thành Đô", "GUrbane", Duration::from_secs(268)).unwrap();
-        assert_eq!(picked[0].time, Duration::from_secs(40));
+        assert_eq!(picked.lines[0].time, Duration::from_secs(40));
     }
 
     #[test]

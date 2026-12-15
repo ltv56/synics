@@ -38,3 +38,19 @@ too often, so wait a minute and retry.
 Check: play a music video in the browser, run `synics --capture 10 clip.wav`, then `synics --shazam clip.wav`.
 The song matches the video and the offset is where the clip began inside the song (video position minus lead-in).
 Silence prints `no match`; no internet prints `Shazam lookup failed`.
+
+## Automatic alignment of browser videos
+
+In `synics --console` or the bar, a browser video (Chrome, Edge, Firefox, Brave, Opera, Vivaldi) whose lyrics
+were found is listened to once: 2 s after the lyrics load it records 8 s of that browser, asks Shazam, and
+saves the result in `%APPDATA%\synics\auto-offsets.json` (same keys as `offsets.json`, `offset_ms` positive =
+lyrics earlier). A second try follows 25 s later if the first one fails. Spotify and other players are not listened to.
+
+Check:
+1. Play a music video that has a lead-in (talking or a title card) in the browser, Spotify silent. The status line
+   says `aligned: lyrics -12.3 s` (the number is how much later the lyrics are read) and the file appears; lyrics now match the singing.
+2. Play the same video again: no second capture, the saved shift is used at once.
+3. Mute the tab before it starts: after two tries the status says `not aligned: no sound from the browser`, no file entry.
+4. Seek or pause while it listens: `playback jumped while listening`, nothing saved.
+5. Put the song in `offsets.json`: no listening, the hand value is used.
+6. Delete the entry from `auto-offsets.json` to measure again. A file that isn't valid JSON is left alone (nothing is saved over it).

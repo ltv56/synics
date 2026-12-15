@@ -1,9 +1,10 @@
 //! Hand-set timing corrections, read from `%APPDATA%\synics\offsets.json`.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config;
 use crate::lrclib::fold;
@@ -19,7 +20,7 @@ pub struct Offsets {
     songs: Vec<Song>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Song {
     artist: String,
     title: String,
@@ -42,15 +43,113 @@ impl Offsets {
     }
 
     pub fn shift_ms(&self, artist: &str, title: &str, duration: Duration) -> i64 {
-        let (artist, title) = (fold(artist), fold(title));
-        let song = self.songs.iter().find(|s| {
-            s.duration_secs.abs_diff(duration.as_secs()) <= DURATION_SLACK_SECS
-                && fold(&s.artist) == artist
-                && fold(&s.title) == title
-        });
+        let song = find_song(&self.songs, artist, title, duration);
         self.global_ms
             .saturating_add(song.map_or(0, |s| s.offset_ms))
     }
+
+    /// Whether the file has an entry for this very song (not only the global shift).
+    pub fn has_song(&self, artist: &str, title: &str, duration: Duration) -> bool {
+        find_song(&self.songs, artist, title, duration).is_some()
+    }
+}
+
+fn find_song<'a>(
+    songs: &'a [Song],
+    artist: &str,
+    title: &str,
+    duration: Duration,
+) -> Option<&'a Song> {
+    let (artist, title) = (fold(artist), fold(title));
+    songs.iter().find(|s| {
+        s.duration_secs.abs_diff(duration.as_secs()) <= DURATION_SLACK_SECS
+            && fold(&s.artist) == artist
+            && fold(&s.title) == title
+    })
+}
+
+/// Corrections measured from the sound, kept in `%APPDATA%\synics\auto-offsets.json`.
+/// Positive values show lyrics earlier, same as the hand file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoOffsets {
+    songs: Vec<Song>,
+}
+
+impl AutoOffsets {
+    fn path() -> Option<PathBuf> {
+        config::dir().map(|dir| dir.join("auto-offsets.json"))
+    }
+
+    pub fn load() -> Self {
+        Self::path().map_or_else(Self::default, |p| Self::load_from(&p))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        Self::read(path).unwrap_or_default()
+    }
+
+    // None when the file exists but cannot be understood
+    fn read(path: &Path) -> Option<Self> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Self::default()),
+            Err(_) => return None,
+        };
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+    }
+
+    pub fn get(&self, artist: &str, title: &str, duration: Duration) -> Option<i64> {
+        find_song(&self.songs, artist, title, duration).map(|s| s.offset_ms)
+    }
+
+    /// Saves one result. Returns false, leaving the file as it was, if it could not be written.
+    pub fn put(artist: &str, title: &str, duration: Duration, offset_ms: i64) -> bool {
+        Self::path().is_some_and(|p| Self::put_to(&p, artist, title, duration, offset_ms))
+    }
+
+    fn put_to(path: &Path, artist: &str, title: &str, duration: Duration, offset_ms: i64) -> bool {
+        // read again so a result saved meanwhile is kept; a file we cannot read is not ours to replace
+        let Some(mut all) = Self::read(path) else {
+            return false;
+        };
+        let (fa, ft) = (fold(artist), fold(title));
+        all.songs.retain(|s| {
+            !(s.duration_secs.abs_diff(duration.as_secs()) <= DURATION_SLACK_SECS
+                && fold(&s.artist) == fa
+                && fold(&s.title) == ft)
+        });
+        all.songs.push(Song {
+            artist: artist.into(),
+            title: title.into(),
+            duration_secs: duration.as_secs(),
+            offset_ms,
+        });
+        let Ok(json) = serde_json::to_string_pretty(&all) else {
+            return false;
+        };
+        if let Some(dir) = path.parent()
+            && fs::create_dir_all(dir).is_err()
+        {
+            return false;
+        }
+        // write beside it, then swap, so a crash never leaves half a file
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_ok()
+    }
+}
+
+// a bigger gap means a wrong match or a seek, not a lead-in
+const MAX_LEAD_MS: i64 = 90_000;
+
+/// How far the video runs ahead of the song, in ms: the video position where the clip began,
+/// minus where Shazam says that spot is in the song.
+pub fn lead_from(video_pos: Duration, song_offset: f64) -> Option<i64> {
+    if !song_offset.is_finite() || song_offset < 0.0 {
+        return None;
+    }
+    let lead = video_pos.as_millis() as i64 - (song_offset * 1000.0).round() as i64;
+    (lead.abs() <= MAX_LEAD_MS).then_some(lead)
 }
 
 #[cfg(test)]
@@ -88,6 +187,79 @@ mod tests {
     fn byte_order_mark_is_accepted() {
         let offsets = Offsets::parse("\u{feff}{\"global_ms\": 5}");
         assert_eq!(offsets.shift_ms("a", "t", Duration::ZERO), 5);
+    }
+
+    #[test]
+    fn lead_is_video_position_minus_song_position() {
+        // the clip began 40 s into the video and 12.5 s into the song: 27.5 s of lead-in
+        assert_eq!(lead_from(Duration::from_secs(40), 12.5), Some(27_500));
+        assert_eq!(lead_from(Duration::from_secs(12), 12.0), Some(0));
+    }
+
+    #[test]
+    fn video_cut_inside_the_song_gives_a_negative_lead() {
+        assert_eq!(lead_from(Duration::from_secs(5), 20.0), Some(-15_000));
+    }
+
+    #[test]
+    fn absurd_leads_and_offsets_are_refused() {
+        assert_eq!(lead_from(Duration::from_secs(500), 1.0), None);
+        assert_eq!(lead_from(Duration::from_secs(1), 200.0), None);
+        assert_eq!(lead_from(Duration::from_secs(10), f64::NAN), None);
+        assert_eq!(lead_from(Duration::from_secs(10), f64::INFINITY), None);
+        assert_eq!(lead_from(Duration::from_secs(10), -1.0), None);
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("synics-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("auto-offsets.json")
+    }
+
+    #[test]
+    fn auto_offset_is_stored_and_found_again() {
+        let path = scratch("store");
+        let secs = Duration::from_secs(268);
+        assert_eq!(AutoOffsets::load_from(&path).get("a", "t", secs), None);
+        assert!(AutoOffsets::put_to(&path, "Đạt G", "Thêm", secs, -27_500));
+        let loaded = AutoOffsets::load_from(&path);
+        assert_eq!(
+            loaded.get("dat g", "THEM", Duration::from_secs(269)),
+            Some(-27_500)
+        );
+        assert_eq!(loaded.get("dat g", "THEM", Duration::from_secs(300)), None);
+    }
+
+    #[test]
+    fn a_new_result_for_the_same_video_replaces_the_old_one_and_keeps_the_others() {
+        let path = scratch("replace");
+        let secs = Duration::from_secs(200);
+        assert!(AutoOffsets::put_to(&path, "a", "one", secs, 1000));
+        assert!(AutoOffsets::put_to(&path, "a", "two", secs, 2000));
+        assert!(AutoOffsets::put_to(&path, "a", "one", secs, 3000));
+        let loaded = AutoOffsets::load_from(&path);
+        assert_eq!(loaded.get("a", "one", secs), Some(3000));
+        assert_eq!(loaded.get("a", "two", secs), Some(2000));
+    }
+
+    #[test]
+    fn a_broken_file_is_not_overwritten() {
+        let path = scratch("broken");
+        fs::write(&path, "{ not json").unwrap();
+        assert_eq!(
+            AutoOffsets::load_from(&path).get("a", "t", Duration::ZERO),
+            None
+        );
+        assert!(!AutoOffsets::put_to(&path, "a", "t", Duration::ZERO, 5));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_hand_entry_for_the_song_is_told_apart_from_the_global_shift() {
+        let offsets = Offsets::parse(FILE);
+        assert!(offsets.has_song("Đạt G", "Thêm Bao Nhiêu Lâu", Duration::from_secs(312)));
+        assert!(!offsets.has_song("Someone", "Else", Duration::from_secs(312)));
     }
 
     #[test]

@@ -64,6 +64,22 @@ fn main_process(procs: &[Proc], exe: &str) -> Option<u32> {
         .map(|p| p.pid)
 }
 
+/// The browser a media session belongs to, from its app id. Other players are not browsers.
+pub fn browser_exe(app_id: &str) -> Option<&'static str> {
+    const IDS: [(&str, &str); 6] = [
+        ("chrome", "chrome.exe"),
+        ("edge", "msedge.exe"),
+        ("vivaldi", "vivaldi.exe"),
+        ("brave", "brave.exe"),
+        ("opera", "opera.exe"),
+        ("firefox", "firefox.exe"),
+    ];
+    let id = app_id.to_lowercase();
+    IDS.iter()
+        .find(|(key, _)| id.contains(key))
+        .map(|(_, exe)| *exe)
+}
+
 /// Pid of the named browser, or of the first known browser that is running.
 pub fn browser_pid(exe: Option<&str>) -> Option<u32> {
     let procs = processes();
@@ -269,6 +285,16 @@ mod tests {
         ];
         assert_eq!(main_process(&procs, "CHROME.EXE"), Some(100));
         assert_eq!(main_process(&procs, "msedge.exe"), None);
+    }
+
+    #[test]
+    fn browser_is_told_from_the_app_id() {
+        assert_eq!(browser_exe("Chrome"), Some("chrome.exe"));
+        assert_eq!(browser_exe("MSEdge"), Some("msedge.exe"));
+        assert_eq!(browser_exe("Vivaldi.ABC123"), Some("vivaldi.exe"));
+        assert_eq!(browser_exe("firefox-308046B0AF4A39CB"), Some("firefox.exe"));
+        assert_eq!(browser_exe("Spotify.exe"), None);
+        assert_eq!(browser_exe(""), None);
     }
 
     #[test]

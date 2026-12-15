@@ -2,8 +2,8 @@ use std::sync::mpsc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::offset::Offsets;
-use crate::{lrc, lrclib, smtc};
+use crate::offset::{AutoOffsets, Offsets, lead_from};
+use crate::{capture, lrc, lrclib, shazam, smtc};
 
 const SMTC_POLL: Duration = Duration::from_millis(500);
 const TICK: Duration = Duration::from_millis(100);
@@ -14,6 +14,11 @@ const END_TAIL_GRACE: Duration = Duration::from_secs(45);
 const MAX_SMTC_ERRORS: u32 = 3;
 // text shown a touch early reads as on time
 const LEAD_MS: i64 = 150;
+// how long to listen to a browser for Shazam, and when to try again if it did not work
+const ALIGN_CLIP: Duration = Duration::from_secs(8);
+const ALIGN_FIRST_DELAY: Duration = Duration::from_secs(2);
+const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(25);
+const ALIGN_ATTEMPTS: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayState {
@@ -54,6 +59,8 @@ struct Clock {
     base_at: Instant,
     last_raw_pos: Duration,
     playing: bool,
+    /// Counts pauses, resumes and seeks, so a measurement can tell the timeline moved under it.
+    jumps: u32,
 }
 
 impl Clock {
@@ -64,6 +71,7 @@ impl Clock {
             base_at: Instant::now(),
             last_raw_pos: track.position,
             playing,
+            jumps: 0,
         }
     }
 
@@ -76,6 +84,9 @@ impl Clock {
             .age
             .map_or(Duration::ZERO, |_| current.abs_diff(reported));
 
+        if playing != self.playing || drift > SEEK_THRESHOLD {
+            self.jumps += 1;
+        }
         if playing != self.playing || track.position != self.last_raw_pos || drift > SEEK_THRESHOLD
         {
             self.base_pos = reported;
@@ -119,6 +130,55 @@ fn lyric_position(pos: Duration, shift_ms: i64) -> Duration {
     } else {
         pos.saturating_sub(by)
     }
+}
+
+/// The shift (positive = lyrics earlier) that Shazam's answer implies, if it is the song we have lyrics for.
+fn shift_from(found: &shazam::Found, track_name: &str, video_pos: Duration) -> Result<i64, String> {
+    if !lrclib::same_name(&found.title, track_name) {
+        return Err(format!("heard \"{}\", not this song", found.title));
+    }
+    lead_from(video_pos, found.offset)
+        .map(|lead| -lead)
+        .ok_or_else(|| "the sound does not fit the video's timeline".into())
+}
+
+enum AlignOutcome {
+    Shift(i64),
+    Failed(String),
+}
+
+/// One try: listen to the browser for a few seconds and ask Shazam where in the song that is.
+fn align_once(exe: &str, track_name: &str, pos0: Duration, at0: Instant) -> AlignOutcome {
+    use AlignOutcome::Failed;
+    let Some(pid) = capture::browser_pid(Some(exe)) else {
+        return Failed(format!("{exe} is not running"));
+    };
+    let clip = match capture::record(pid, ALIGN_CLIP) {
+        Ok(clip) => clip,
+        Err(e) => return Failed(format!("capture failed: {e}")),
+    };
+    if clip.samples.is_empty() {
+        return Failed("no sound from the browser".into());
+    }
+    // where the video was when the recording began
+    let at_start = pos0 + clip.started.saturating_duration_since(at0);
+    match shazam::recognise(&clip.samples) {
+        shazam::Outcome::Found(found) => match shift_from(&found, track_name, at_start) {
+            Ok(shift) => AlignOutcome::Shift(shift),
+            Err(e) => Failed(e),
+        },
+        shazam::Outcome::NoMatch => Failed("song not recognised".into()),
+        shazam::Outcome::Error(e) => Failed(format!("shazam: {e}")),
+    }
+}
+
+/// Listening to the browser to find where its video starts the song.
+struct Align {
+    exe: &'static str,
+    track_name: String,
+    attempts: u8,
+    next_try: Instant,
+    busy: bool,
 }
 
 fn compute_display(
@@ -176,11 +236,17 @@ where
 {
     let mut manager = smtc::manager()?;
     let (tx, rx) = mpsc::channel::<(TrackKey, lrclib::FetchOutcome)>();
+    let (align_tx, align_rx) = mpsc::channel::<(TrackKey, u32, AlignOutcome)>();
 
     let mut current_key: Option<TrackKey> = None;
     let mut clock: Option<Clock> = None;
     let mut lyrics: Option<Vec<lrc::Line>> = None;
     let mut shift_ms = 0;
+    // the part of `shift_ms` set by hand; a measured shift is added to it
+    let mut hand_shift_ms = 0;
+    // a hand entry or a saved measurement for this song means no listening
+    let mut may_align = false;
+    let mut align: Option<Align> = None;
     let mut last_display = DisplayState::Hidden;
     let mut last_poll: Option<Instant> = None;
     let mut smtc_errors = 0u32;
@@ -198,6 +264,7 @@ where
                                 current_key = None;
                                 clock = None;
                                 lyrics = None;
+                                align = None;
                                 on_event(Event::LyricsStatus("no active media".into()));
                             }
                         }
@@ -216,12 +283,24 @@ where
                                 current_key = Some(key.clone());
                                 clock = Some(Clock::new(track));
                                 lyrics = None;
+                                align = None;
                                 // read on each new track, so a hand edit needs no restart
-                                shift_ms = Offsets::load().shift_ms(
-                                    &track.artist,
-                                    &track.title,
-                                    track.duration,
-                                );
+                                let offsets = Offsets::load();
+                                hand_shift_ms =
+                                    offsets.shift_ms(&track.artist, &track.title, track.duration);
+                                let hand_entry =
+                                    offsets.has_song(&track.artist, &track.title, track.duration);
+                                let measured = if hand_entry {
+                                    None
+                                } else {
+                                    AutoOffsets::load().get(
+                                        &track.artist,
+                                        &track.title,
+                                        track.duration,
+                                    )
+                                };
+                                shift_ms = hand_shift_ms.saturating_add(measured.unwrap_or(0));
+                                may_align = !hand_entry && measured.is_none();
 
                                 if track.duration >= VIDEO_MAX_DURATION {
                                     on_event(Event::LyricsStatus(
@@ -262,12 +341,21 @@ where
                 continue;
             }
             match outcome {
-                lrclib::FetchOutcome::Found(lines) => {
+                lrclib::FetchOutcome::Found(found) => {
                     on_event(Event::LyricsStatus(format!(
                         "loaded {} timed lines",
-                        lines.len()
+                        found.lines.len()
                     )));
-                    lyrics = Some(lines);
+                    lyrics = Some(found.lines);
+                    if may_align && let Some(exe) = capture::browser_exe(&key.app) {
+                        align = Some(Align {
+                            exe,
+                            track_name: found.track_name,
+                            attempts: 0,
+                            next_try: Instant::now() + ALIGN_FIRST_DELAY,
+                            busy: false,
+                        });
+                    }
                 }
                 lrclib::FetchOutcome::NotFound => {
                     on_event(Event::LyricsStatus("no synced lyrics found".into()));
@@ -276,6 +364,52 @@ where
                     on_event(Event::LyricsStatus(format!("lyrics fetch failed: {err}")));
                 }
             }
+        }
+
+        while let Ok((key, jumps, outcome)) = align_rx.try_recv() {
+            if current_key.as_ref() != Some(&key) {
+                continue;
+            }
+            let Some(a) = align.as_mut() else { continue };
+            a.busy = false;
+            let jumped = clock.as_ref().is_none_or(|c| c.jumps != jumps);
+            let failure = match outcome {
+                AlignOutcome::Shift(_) if jumped => "playback jumped while listening".to_string(),
+                AlignOutcome::Shift(ms) => {
+                    shift_ms = hand_shift_ms.saturating_add(ms);
+                    AutoOffsets::put(&key.artist, &key.title, key.duration, ms);
+                    on_event(Event::LyricsStatus(format!(
+                        "aligned: lyrics {:+.1} s",
+                        ms as f64 / 1000.0
+                    )));
+                    align = None;
+                    continue;
+                }
+                AlignOutcome::Failed(e) => e,
+            };
+            if a.attempts >= ALIGN_ATTEMPTS {
+                on_event(Event::LyricsStatus(format!("not aligned: {failure}")));
+                align = None;
+            } else {
+                a.next_try = Instant::now() + ALIGN_RETRY_DELAY;
+            }
+        }
+
+        if let (Some(a), Some(c), Some(key)) =
+            (align.as_mut(), clock.as_ref(), current_key.as_ref())
+            && !a.busy
+            && c.playing
+            && Instant::now() >= a.next_try
+        {
+            a.busy = true;
+            a.attempts += 1;
+            let (pos0, at0, jumps) = (c.now(), Instant::now(), c.jumps);
+            let (exe, name) = (a.exe, a.track_name.clone());
+            let (tx, key) = (align_tx.clone(), key.clone());
+            std::thread::spawn(move || {
+                let outcome = align_once(exe, &name, pos0, at0);
+                let _ = tx.send((key, jumps, outcome));
+            });
         }
 
         let display = compute_display(
@@ -332,6 +466,68 @@ mod tests {
         );
         assert_eq!(lyric_position(secs(1), -5000), Duration::ZERO);
         assert_eq!(lyric_position(secs(1), i64::MIN), Duration::ZERO);
+    }
+
+    fn found(title: &str, offset: f64) -> shazam::Found {
+        shazam::Found {
+            title: title.into(),
+            artist: "x".into(),
+            offset,
+        }
+    }
+
+    #[test]
+    fn lyrics_move_back_by_the_lead_in_of_the_video() {
+        // clip began 40 s into the video, 12.5 s into the song: lyrics must be read 27.5 s earlier
+        let shift = shift_from(
+            &found("Có hẹn với thanh xuân", 12.5),
+            "co hen voi thanh xuan",
+            secs(40),
+        );
+        assert_eq!(shift, Ok(-27_500));
+    }
+
+    #[test]
+    fn another_song_is_not_used() {
+        let shift = shift_from(
+            &found("Other Song", 12.5),
+            "co hen voi thanh xuan",
+            secs(40),
+        );
+        assert!(shift.is_err());
+    }
+
+    #[test]
+    fn an_absurd_gap_is_not_used() {
+        let shift = shift_from(&found("Song", 1.0), "Song", secs(900));
+        assert!(shift.is_err());
+    }
+
+    #[test]
+    fn a_pause_or_seek_counts_as_a_jump_but_normal_progress_does_not() {
+        let track = |pos: u64, status: &'static str| smtc::Track {
+            app: "a".into(),
+            title: "t".into(),
+            artist: "x".into(),
+            album: String::new(),
+            duration: secs(200),
+            position: secs(pos),
+            age: Some(Duration::ZERO),
+            status,
+        };
+        let mut clock = Clock::new(&track(10, "playing"));
+        clock.sync(&track(10, "playing"));
+        assert_eq!(clock.jumps, 0);
+        clock.base_at -= secs(1);
+        clock.sync(&track(11, "playing"));
+        assert_eq!(clock.jumps, 0);
+        clock.sync(&track(11, "paused"));
+        assert_eq!(clock.jumps, 1);
+        clock.sync(&track(11, "playing"));
+        assert_eq!(clock.jumps, 2);
+        // a seek while playing
+        clock.sync(&track(90, "playing"));
+        assert_eq!(clock.jumps, 3);
     }
 
     #[test]
