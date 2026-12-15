@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,7 +35,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture,
-    SetCapture, UnregisterHotKey, VK_CONTROL, VK_MENU,
+    SetCapture, UnregisterHotKey, VK_CONTROL, VK_LEFT, VK_MENU, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
@@ -50,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Result, w};
 
 use crate::config::{self, Config};
-use crate::engine::{self, DisplayState, Event};
+use crate::engine::{self, Command, DisplayState, Event};
 use crate::tray;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -62,6 +63,10 @@ const TIMER_MODS: usize = 1;
 const TIMER_FADE: usize = 2;
 const TIMER_TOPMOST: usize = 3;
 const HOTKEY_TOGGLE: i32 = 1;
+const HOTKEY_EARLIER: i32 = 2;
+const HOTKEY_LATER: i32 = 3;
+// one press of Ctrl+Alt+Left/Right
+const NUDGE_MS: i64 = 500;
 
 const FADE_DURATION_MS: f32 = 180.0;
 const FADE_START_ALPHA: f32 = 60.0;
@@ -95,6 +100,7 @@ struct UiState {
 struct WindowState {
     shared: Arc<Mutex<DisplayState>>,
     tip: Arc<Mutex<String>>,
+    commands: Sender<Command>,
     /// Sent by Explorer after it restarts and loses every tray icon.
     taskbar_created: u32,
     renderer: Renderer,
@@ -614,8 +620,15 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_TOGGLE {
-                toggle_bar(hwnd, state);
+            match wparam.0 as i32 {
+                HOTKEY_TOGGLE => toggle_bar(hwnd, state),
+                HOTKEY_EARLIER => {
+                    let _ = state.commands.send(Command::Nudge(NUDGE_MS));
+                }
+                HOTKEY_LATER => {
+                    let _ = state.commands.send(Command::Nudge(-NUDGE_MS));
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -763,7 +776,9 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             tray::remove(hwnd);
             unsafe {
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE);
+                for id in [HOTKEY_TOGGLE, HOTKEY_EARLIER, HOTKEY_LATER] {
+                    let _ = UnregisterHotKey(Some(hwnd), id);
+                }
                 let _ = KillTimer(Some(hwnd), TIMER_MODS);
                 let _ = KillTimer(Some(hwnd), TIMER_FADE);
                 let _ = KillTimer(Some(hwnd), TIMER_TOPMOST);
@@ -830,9 +845,11 @@ fn run_inner() -> Result<()> {
     let cfg = config::load();
 
     let tip = Arc::new(Mutex::new(IDLE_TIP.to_string()));
+    let (commands, engine_commands) = std::sync::mpsc::channel();
     let state = Box::new(WindowState {
         shared: Arc::clone(&shared),
         tip: Arc::clone(&tip),
+        commands,
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         renderer,
         ui: RefCell::new(UiState {
@@ -857,6 +874,12 @@ fn run_inner() -> Result<()> {
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             u32::from(b'L'),
         );
+        // no NOREPEAT: holding the key keeps nudging
+        for (id, key) in [(HOTKEY_EARLIER, VK_RIGHT), (HOTKEY_LATER, VK_LEFT)] {
+            if RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_ALT, u32::from(key.0)).is_err() {
+                eprintln!("hotkey Ctrl+Alt+Arrow is taken by another program");
+            }
+        }
     }
 
     let hwnd_raw = hwnd.0 as usize;
@@ -877,19 +900,22 @@ fn run_inner() -> Result<()> {
             }
             post(WM_APP_TIP);
         };
-        let result = engine::run(|ev| match ev {
-            Event::TrackChanged { title, artist } => {
-                song = format!("{title} — {artist}");
-                set_tip(song.clone());
-            }
-            Event::LyricsStatus(status) => set_tip(format!("{song}\n{status}")),
-            Event::Display(display) => {
-                if let Ok(mut guard) = engine_shared.lock() {
-                    *guard = display;
+        let result = engine::run(
+            |ev| match ev {
+                Event::TrackChanged { title, artist } => {
+                    song = format!("{title} — {artist}");
+                    set_tip(song.clone());
                 }
-                post(WM_APP_UPDATE);
-            }
-        });
+                Event::LyricsStatus(status) => set_tip(format!("{song}\n{status}")),
+                Event::Display(display) => {
+                    if let Ok(mut guard) = engine_shared.lock() {
+                        *guard = display;
+                    }
+                    post(WM_APP_UPDATE);
+                }
+            },
+            engine_commands,
+        );
         if let Err(e) = result {
             set_tip(format!("synics stopped: {e}"));
         }

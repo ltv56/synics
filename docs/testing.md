@@ -19,6 +19,19 @@ accents don't matter; the duration may differ by up to 2 s.
 Check: run `synics --console`, note when a line appears, set `global_ms` to `5000`, restart the track:
 lines now appear 5 s earlier. A file that isn't valid JSON is ignored with a warning.
 
+## Nudging the timing with the keyboard
+
+With the bar running (`synics`, not `--console`): `Ctrl+Alt+→` shows the lyrics 0.5 s earlier, `Ctrl+Alt+←` 0.5 s
+later (hold to repeat). The tray tooltip says `timing +2.0 s` (with `hand`/`measured` parts when Shazam measured one).
+The change applies at once and is written to the song's entry in `offsets.json` (about 0.4 s after the last press,
+and when the track changes). It is added to `global_ms` and to the measured shift.
+
+Check:
+1. Play a song, press `Ctrl+Alt+→` four times: lines appear 2 s earlier, the file has the entry with `offset_ms: 2000`.
+2. Play the song again: the shift is kept. Press `Ctrl+Alt+←` four times: the entry is gone from the file.
+3. Hand edits to `global_ms` and other songs survive a nudge. A file that isn't valid JSON is left alone and a message is printed.
+4. A browser video with a saved measurement: nudging adds to it (tooltip shows both parts).
+
 ## Recording a browser's sound
 
 `synics --capture <secs> <out.wav> [browser.exe]` records only what the browser plays (WASAPI process
@@ -52,5 +65,5 @@ Check:
 2. Play the same video again: no second capture, the saved shift is used at once.
 3. Mute the tab before it starts: after two tries the status says `not aligned: no sound from the browser`, no file entry.
 4. Seek or pause while it listens: `playback jumped while listening`, nothing saved.
-5. Put the song in `offsets.json`: no listening, the hand value is used.
+5. Put the song in `offsets.json`: it is still listened to, and the hand value is added to the measured one.
 6. Delete the entry from `auto-offsets.json` to measure again. A file that isn't valid JSON is left alone (nothing is saved over it).

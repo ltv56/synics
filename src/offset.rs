@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config;
@@ -13,7 +14,7 @@ use crate::lrclib::fold;
 const DURATION_SLACK_SECS: u64 = 2;
 
 /// Positive values show lyrics earlier.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Offsets {
     global_ms: i64,
@@ -29,9 +30,19 @@ struct Song {
 }
 
 impl Offsets {
+    fn path() -> Option<PathBuf> {
+        config::dir().map(|dir| dir.join("offsets.json"))
+    }
+
     pub fn load() -> Self {
-        let raw = config::dir().and_then(|dir| fs::read_to_string(dir.join("offsets.json")).ok());
-        raw.map_or_else(Self::default, |raw| Self::parse(&raw))
+        Self::path().map_or_else(Self::default, |p| Self::load_from(&p))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => Self::parse(&raw),
+            Err(_) => Self::default(),
+        }
     }
 
     fn parse(raw: &str) -> Self {
@@ -42,15 +53,88 @@ impl Offsets {
         })
     }
 
+    #[cfg(test)]
     pub fn shift_ms(&self, artist: &str, title: &str, duration: Duration) -> i64 {
-        let song = find_song(&self.songs, artist, title, duration);
         self.global_ms
-            .saturating_add(song.map_or(0, |s| s.offset_ms))
+            .saturating_add(self.song_ms(artist, title, duration))
+    }
+
+    pub fn global_ms(&self) -> i64 {
+        self.global_ms
+    }
+
+    /// The part of the shift that belongs to this song alone.
+    pub fn song_ms(&self, artist: &str, title: &str, duration: Duration) -> i64 {
+        find_song(&self.songs, artist, title, duration).map_or(0, |s| s.offset_ms)
     }
 
     /// Whether the file has an entry for this very song (not only the global shift).
+    #[cfg(test)]
     pub fn has_song(&self, artist: &str, title: &str, duration: Duration) -> bool {
         find_song(&self.songs, artist, title, duration).is_some()
+    }
+
+    /// Saves this song's own shift (0 drops the entry), keeping the rest of the file.
+    /// Returns false, leaving the file as it was, if it could not be written.
+    pub fn put_song(artist: &str, title: &str, duration: Duration, offset_ms: i64) -> bool {
+        Self::path().is_some_and(|p| Self::put_song_to(&p, artist, title, duration, offset_ms))
+    }
+
+    fn put_song_to(
+        path: &Path,
+        artist: &str,
+        title: &str,
+        duration: Duration,
+        offset_ms: i64,
+    ) -> bool {
+        // read again so an edit made by hand meanwhile is kept
+        let Some(mut all) = read_json::<Self>(path) else {
+            return false;
+        };
+        upsert(&mut all.songs, artist, title, duration, offset_ms);
+        write_json(path, &all)
+    }
+}
+
+// None when the file exists but cannot be understood
+fn read_json<T: Default + DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(T::default()),
+        Err(_) => return None,
+    };
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
+    let Ok(json) = serde_json::to_string_pretty(value) else {
+        return false;
+    };
+    if let Some(dir) = path.parent()
+        && fs::create_dir_all(dir).is_err()
+    {
+        return false;
+    }
+    // write beside it, then swap, so a crash never leaves half a file
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_ok()
+}
+
+/// Replaces the entry for this video, if any. A zero shift leaves no entry.
+fn upsert(songs: &mut Vec<Song>, artist: &str, title: &str, duration: Duration, offset_ms: i64) {
+    let (fa, ft) = (fold(artist), fold(title));
+    songs.retain(|s| {
+        !(s.duration_secs.abs_diff(duration.as_secs()) <= DURATION_SLACK_SECS
+            && fold(&s.artist) == fa
+            && fold(&s.title) == ft)
+    });
+    if offset_ms != 0 {
+        songs.push(Song {
+            artist: artist.into(),
+            title: title.into(),
+            duration_secs: duration.as_secs(),
+            offset_ms,
+        });
     }
 }
 
@@ -86,17 +170,7 @@ impl AutoOffsets {
     }
 
     fn load_from(path: &Path) -> Self {
-        Self::read(path).unwrap_or_default()
-    }
-
-    // None when the file exists but cannot be understood
-    fn read(path: &Path) -> Option<Self> {
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Self::default()),
-            Err(_) => return None,
-        };
-        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+        read_json(path).unwrap_or_default()
     }
 
     pub fn get(&self, artist: &str, title: &str, duration: Duration) -> Option<i64> {
@@ -110,32 +184,11 @@ impl AutoOffsets {
 
     fn put_to(path: &Path, artist: &str, title: &str, duration: Duration, offset_ms: i64) -> bool {
         // read again so a result saved meanwhile is kept; a file we cannot read is not ours to replace
-        let Some(mut all) = Self::read(path) else {
+        let Some(mut all) = read_json::<Self>(path) else {
             return false;
         };
-        let (fa, ft) = (fold(artist), fold(title));
-        all.songs.retain(|s| {
-            !(s.duration_secs.abs_diff(duration.as_secs()) <= DURATION_SLACK_SECS
-                && fold(&s.artist) == fa
-                && fold(&s.title) == ft)
-        });
-        all.songs.push(Song {
-            artist: artist.into(),
-            title: title.into(),
-            duration_secs: duration.as_secs(),
-            offset_ms,
-        });
-        let Ok(json) = serde_json::to_string_pretty(&all) else {
-            return false;
-        };
-        if let Some(dir) = path.parent()
-            && fs::create_dir_all(dir).is_err()
-        {
-            return false;
-        }
-        // write beside it, then swap, so a crash never leaves half a file
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_ok()
+        upsert(&mut all.songs, artist, title, duration, offset_ms);
+        write_json(path, &all)
     }
 }
 
@@ -260,6 +313,69 @@ mod tests {
         let offsets = Offsets::parse(FILE);
         assert!(offsets.has_song("Đạt G", "Thêm Bao Nhiêu Lâu", Duration::from_secs(312)));
         assert!(!offsets.has_song("Someone", "Else", Duration::from_secs(312)));
+    }
+
+    fn hand_scratch(name: &str) -> std::path::PathBuf {
+        scratch(name).with_file_name("offsets.json")
+    }
+
+    #[test]
+    fn a_hand_nudge_is_stored_and_found_again_next_to_the_global_shift() {
+        let path = hand_scratch("hand-store");
+        fs::write(&path, FILE).unwrap();
+        let secs = Duration::from_secs(200);
+        assert!(Offsets::put_song_to(&path, "Ai đó", "Bài", secs, 1500));
+        let loaded = Offsets::load_from(&path);
+        assert_eq!(loaded.shift_ms("ai do", "BAI", secs), 1600);
+        // the entries and the global shift already in the file stay
+        assert_eq!(
+            loaded.shift_ms("Đạt G", "Thêm Bao Nhiêu Lâu", Duration::from_secs(312)),
+            -1900
+        );
+    }
+
+    #[test]
+    fn a_hand_nudge_replaces_the_old_one_for_the_same_video() {
+        let path = hand_scratch("hand-replace");
+        let secs = Duration::from_secs(200);
+        assert!(Offsets::put_song_to(&path, "a", "t", secs, 500));
+        assert!(Offsets::put_song_to(
+            &path,
+            "A",
+            "T",
+            Duration::from_secs(201),
+            900
+        ));
+        let loaded = Offsets::load_from(&path);
+        assert_eq!(loaded.songs.len(), 1);
+        assert_eq!(loaded.song_ms("a", "t", secs), 900);
+    }
+
+    #[test]
+    fn a_zero_nudge_removes_the_entry() {
+        let path = hand_scratch("hand-zero");
+        let secs = Duration::from_secs(200);
+        assert!(Offsets::put_song_to(&path, "a", "t", secs, 500));
+        assert!(Offsets::put_song_to(&path, "a", "t", secs, 0));
+        let loaded = Offsets::load_from(&path);
+        assert!(!loaded.has_song("a", "t", secs));
+    }
+
+    #[test]
+    fn a_hand_file_that_cannot_be_read_is_not_overwritten() {
+        let path = hand_scratch("hand-broken");
+        fs::write(&path, "{ not json").unwrap();
+        assert!(!Offsets::put_song_to(&path, "a", "t", Duration::ZERO, 5));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn song_part_of_the_hand_shift_leaves_out_the_global_one() {
+        let offsets = Offsets::parse(FILE);
+        let secs = Duration::from_secs(312);
+        assert_eq!(offsets.song_ms("Đạt G", "Thêm Bao Nhiêu Lâu", secs), -2000);
+        assert_eq!(offsets.song_ms("Someone", "Else", secs), 0);
+        assert_eq!(offsets.global_ms(), 100);
     }
 
     #[test]

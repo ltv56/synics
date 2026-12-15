@@ -88,21 +88,26 @@ fn run_overlay() -> ExitCode {
 
 fn console() -> windows::core::Result<()> {
     println!("synics: listening for media (Ctrl+C to quit)");
-    engine::run(|ev| match ev {
-        Event::TrackChanged { title, artist } => {
-            println!("\n♪ {title} — {artist}");
-        }
-        Event::LyricsStatus(msg) => {
-            println!("  ({msg})");
-        }
-        Event::Display(DisplayState::Lines { primary, secondary }) => {
-            println!("> {primary}");
-            if let Some(next) = secondary {
-                println!("  {next}");
+    // nobody sends hand changes in the console; the sender must outlive the loop
+    let (_keep, commands) = std::sync::mpsc::channel();
+    engine::run(
+        |ev| match ev {
+            Event::TrackChanged { title, artist } => {
+                println!("\n♪ {title} — {artist}");
             }
-        }
-        Event::Display(DisplayState::Hidden) => {}
-    })
+            Event::LyricsStatus(msg) => {
+                println!("  ({msg})");
+            }
+            Event::Display(DisplayState::Lines { primary, secondary }) => {
+                println!("> {primary}");
+                if let Some(next) = secondary {
+                    println!("  {next}");
+                }
+            }
+            Event::Display(DisplayState::Hidden) => {}
+        },
+        commands,
+    )
 }
 
 fn probe() -> windows::core::Result<()> {

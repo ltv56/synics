@@ -19,6 +19,10 @@ const ALIGN_CLIP: Duration = Duration::from_secs(8);
 const ALIGN_FIRST_DELAY: Duration = Duration::from_secs(2);
 const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(25);
 const ALIGN_ATTEMPTS: u8 = 2;
+// a hand shift beyond this is a slip, not a correction
+const MAX_MANUAL_MS: i64 = 60_000;
+// keys held down or a slider dragged make many changes; write once they settle
+const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayState {
@@ -34,6 +38,75 @@ pub enum Event {
     TrackChanged { title: String, artist: String },
     LyricsStatus(String),
     Display(DisplayState),
+}
+
+/// What the user asks of the engine while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Move the hand shift by this many ms; positive shows lyrics earlier.
+    Nudge(i64),
+}
+
+/// The parts of the lyric shift for one song. Positive values show lyrics earlier.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Timing {
+    /// From `offsets.json`, for every song.
+    global_ms: i64,
+    /// Set by hand for this song, saved in `offsets.json`.
+    manual_ms: i64,
+    /// Measured from the sound, saved in `auto-offsets.json`.
+    auto_ms: Option<i64>,
+}
+
+impl Timing {
+    fn total(&self) -> i64 {
+        self.global_ms
+            .saturating_add(self.manual_ms)
+            .saturating_add(self.auto_ms.unwrap_or(0))
+    }
+
+    fn set_manual(&mut self, ms: i64) {
+        self.manual_ms = ms.clamp(-MAX_MANUAL_MS, MAX_MANUAL_MS);
+    }
+
+    fn nudge(&mut self, by_ms: i64) {
+        self.set_manual(self.manual_ms.saturating_add(by_ms));
+    }
+
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Nudge(by) => self.nudge(by),
+        }
+    }
+}
+
+fn seconds(ms: i64) -> String {
+    format!("{:+.1} s", ms as f64 / 1000.0)
+}
+
+fn describe_timing(t: &Timing) -> String {
+    match t.auto_ms {
+        Some(auto) => format!(
+            "timing {} (hand {}, measured {})",
+            seconds(t.total()),
+            seconds(t.manual_ms),
+            seconds(auto)
+        ),
+        None => format!("timing {}", seconds(t.total())),
+    }
+}
+
+/// Saves the hand shift of the song if a change is waiting to be written.
+fn save_pending(pending: &mut Option<Instant>, key: Option<&TrackKey>, timing: &Timing) {
+    let Some(key) = key else {
+        *pending = None;
+        return;
+    };
+    if pending.take().is_some()
+        && !Offsets::put_song(&key.artist, &key.title, key.duration, timing.manual_ms)
+    {
+        eprintln!("offsets.json not updated: it could not be read or written");
+    }
 }
 
 #[derive(Clone)]
@@ -239,7 +312,7 @@ fn compute_display(
     DisplayState::Hidden
 }
 
-pub fn run<F>(mut on_event: F) -> windows::core::Result<()>
+pub fn run<F>(mut on_event: F, commands: mpsc::Receiver<Command>) -> windows::core::Result<()>
 where
     F: FnMut(Event),
 {
@@ -250,10 +323,10 @@ where
     let mut current_key: Option<TrackKey> = None;
     let mut clock: Option<Clock> = None;
     let mut lyrics: Option<Vec<lrc::Line>> = None;
-    let mut shift_ms = 0;
-    // the part of `shift_ms` set by hand; a measured shift is added to it
-    let mut hand_shift_ms = 0;
-    // a hand entry or a saved measurement for this song means no listening
+    let mut timing = Timing::default();
+    // set when a hand change is waiting to be written, to the time of the last change
+    let mut unsaved: Option<Instant> = None;
+    // a saved measurement for this song means no listening
     let mut may_align = false;
     let mut align: Option<Align> = None;
     let mut last_display = DisplayState::Hidden;
@@ -270,6 +343,7 @@ where
                     match active {
                         None => {
                             if current_key.is_some() {
+                                save_pending(&mut unsaved, current_key.as_ref(), &timing);
                                 current_key = None;
                                 clock = None;
                                 lyrics = None;
@@ -285,6 +359,7 @@ where
                                 duration: track.duration,
                             };
                             if current_key.as_ref() != Some(&key) {
+                                save_pending(&mut unsaved, current_key.as_ref(), &timing);
                                 on_event(Event::TrackChanged {
                                     title: track.title.clone(),
                                     artist: track.artist.clone(),
@@ -295,21 +370,21 @@ where
                                 align = None;
                                 // read on each new track, so a hand edit needs no restart
                                 let offsets = Offsets::load();
-                                hand_shift_ms =
-                                    offsets.shift_ms(&track.artist, &track.title, track.duration);
-                                let hand_entry =
-                                    offsets.has_song(&track.artist, &track.title, track.duration);
-                                let measured = if hand_entry {
-                                    None
-                                } else {
-                                    AutoOffsets::load().get(
+                                let measured = AutoOffsets::load().get(
+                                    &track.artist,
+                                    &track.title,
+                                    track.duration,
+                                );
+                                timing = Timing {
+                                    global_ms: offsets.global_ms(),
+                                    manual_ms: offsets.song_ms(
                                         &track.artist,
                                         &track.title,
                                         track.duration,
-                                    )
+                                    ),
+                                    auto_ms: measured,
                                 };
-                                shift_ms = hand_shift_ms.saturating_add(measured.unwrap_or(0));
-                                may_align = !hand_entry && measured.is_none();
+                                may_align = measured.is_none();
 
                                 if track.duration >= VIDEO_MAX_DURATION {
                                     on_event(Event::LyricsStatus(
@@ -385,7 +460,7 @@ where
             let failure = match outcome {
                 AlignOutcome::Shift(_) if jumped => "playback jumped while listening".to_string(),
                 AlignOutcome::Shift(ms) => {
-                    shift_ms = hand_shift_ms.saturating_add(ms);
+                    timing.auto_ms = Some(ms);
                     AutoOffsets::put(&key.artist, &key.title, key.duration, ms);
                     on_event(Event::LyricsStatus(format!(
                         "aligned: lyrics {:+.1} s",
@@ -424,11 +499,26 @@ where
             });
         }
 
+        while let Ok(command) = commands.try_recv() {
+            if current_key.is_none() {
+                continue;
+            }
+            let before = timing.manual_ms;
+            timing.apply(command);
+            if timing.manual_ms != before {
+                unsaved = Some(Instant::now());
+            }
+            on_event(Event::LyricsStatus(describe_timing(&timing)));
+        }
+        if unsaved.is_some_and(|at| at.elapsed() >= SAVE_DELAY) {
+            save_pending(&mut unsaved, current_key.as_ref(), &timing);
+        }
+
         let display = compute_display(
             current_key.as_ref(),
             clock.as_ref(),
             lyrics.as_deref(),
-            shift_ms,
+            timing.total(),
         );
         if display != last_display {
             last_display = display.clone();
@@ -554,6 +644,59 @@ mod tests {
         // a seek while playing
         clock.sync(&track(90, "playing"));
         assert_eq!(clock.jumps, 3);
+    }
+
+    #[test]
+    fn total_adds_the_global_hand_and_measured_shifts() {
+        let t = Timing {
+            global_ms: 100,
+            manual_ms: 300,
+            auto_ms: Some(-5_100),
+        };
+        assert_eq!(t.total(), -4_700);
+        let t = Timing { auto_ms: None, ..t };
+        assert_eq!(t.total(), 400);
+    }
+
+    #[test]
+    fn nudges_add_up_and_stop_at_a_minute() {
+        let mut t = Timing::default();
+        t.nudge(500);
+        t.nudge(500);
+        t.nudge(-100);
+        assert_eq!(t.manual_ms, 900);
+        t.nudge(i64::MAX);
+        assert_eq!(t.manual_ms, MAX_MANUAL_MS);
+        t.set_manual(i64::MIN);
+        assert_eq!(t.manual_ms, -MAX_MANUAL_MS);
+        t.set_manual(0);
+        assert_eq!(t.manual_ms, 0);
+    }
+
+    #[test]
+    fn a_nudge_does_not_touch_the_measured_shift() {
+        let mut t = Timing {
+            auto_ms: Some(-5_100),
+            ..Timing::default()
+        };
+        t.nudge(500);
+        assert_eq!(t.auto_ms, Some(-5_100));
+        assert_eq!(t.total(), -4_600);
+    }
+
+    #[test]
+    fn timing_status_says_what_was_set_by_hand_and_what_was_measured() {
+        let t = Timing {
+            global_ms: 0,
+            manual_ms: 500,
+            auto_ms: Some(-5_100),
+        };
+        assert_eq!(
+            describe_timing(&t),
+            "timing -4.6 s (hand +0.5 s, measured -5.1 s)"
+        );
+        let t = Timing { auto_ms: None, ..t };
+        assert_eq!(describe_timing(&t), "timing +0.5 s");
     }
 
     #[test]
