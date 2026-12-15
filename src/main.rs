@@ -1,3 +1,4 @@
+mod capture;
 mod config;
 mod engine;
 mod lrc;
@@ -38,8 +39,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--capture") => capture_cli(),
         _ => {
-            eprintln!("usage: synics [--console | --probe]");
+            eprintln!(
+                "usage: synics [--console | --probe | --capture <secs> <out.wav> [browser.exe]]"
+            );
             ExitCode::from(2)
         }
     }
@@ -126,4 +130,36 @@ fn probe() -> windows::core::Result<()> {
         sleep(PROBE_INTERVAL);
     }
     Ok(())
+}
+
+fn capture_cli() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let (Some(secs), Some(path)) = (
+        args.first().and_then(|s| s.parse::<f64>().ok()),
+        args.get(1),
+    ) else {
+        eprintln!("usage: synics --capture <secs> <out.wav> [browser.exe]");
+        return ExitCode::from(2);
+    };
+    let Some(pid) = capture::browser_pid(args.get(2).map(String::as_str)) else {
+        eprintln!("no browser process found");
+        return ExitCode::FAILURE;
+    };
+    println!("recording process tree of pid {pid} for {secs} s");
+    let clip = match capture::record(pid, Duration::from_secs_f64(secs)) {
+        Ok(clip) => clip,
+        Err(e) => {
+            eprintln!("capture failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let heard = clip.samples.len() as f64 / f64::from(capture::SAMPLE_RATE);
+    println!("got {heard:.1} s of sound");
+    match std::fs::write(path, capture::wav(&clip.samples)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cannot write {path}: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
