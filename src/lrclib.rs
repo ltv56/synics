@@ -203,6 +203,16 @@ fn is_combining_mark(c: char) -> bool {
     matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
 }
 
+/// Both names are the same, one maybe with an extra word like "Official". A shared single word is not enough.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let squash = |s: &str| -> String { fold(s).chars().filter(|c| !c.is_whitespace()).collect() };
+    let (a, b) = (squash(a), squash(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || (a.len().min(b.len()) >= 4 && (a.contains(&b) || b.contains(&a)))
+}
+
 pub fn artist_matches(found: &str, wanted: &str) -> bool {
     let f = fold(found);
     let w = fold(wanted);

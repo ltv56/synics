@@ -1,8 +1,8 @@
 //! Turn a player's title and artist into (artist, title) pairs worth looking up.
 
-use crate::lrclib::{artist_matches, fold};
+use crate::lrclib::{fold, same_name};
 
-const MAX_CANDIDATES: usize = 3;
+const MAX_CANDIDATES: usize = 4;
 // matched as whole words after folding
 const NOISE: &[&str] = &[
     "official",
@@ -52,13 +52,14 @@ pub fn candidates(title: &str, artist: &str) -> Vec<(String, String)> {
         push(&mut out, &channel, title);
     } else if let [a, b, ..] = main.as_slice() {
         // one side of "A - B" is the artist; a bracket like "(X Remix)" may name the channel too
-        let is_channel = |part: &str| {
-            !channel.is_empty() && artist_matches(&drop_brackets(part, |_| true), &channel)
-        };
+        let is_channel =
+            |part: &str| !channel.is_empty() && same_name(&drop_brackets(part, |_| true), &channel);
         if is_channel(a) {
             push(&mut out, &first_artist(a), b);
+            push_co_artists(&mut out, a, b);
         } else if is_channel(b) {
             push(&mut out, &first_artist(b), a);
+            push_co_artists(&mut out, b, a);
         } else {
             push(&mut out, &first_artist(a), b);
             push(&mut out, &first_artist(b), a);
@@ -74,7 +75,7 @@ pub fn candidates(title: &str, artist: &str) -> Vec<(String, String)> {
     }
 
     if let Some((artist, first)) = out.first().cloned() {
-        let plain = without_version(&first);
+        let plain = plain_title(&first);
         if plain != first && !plain.is_empty() && !out.contains(&(artist.clone(), plain.clone())) {
             out.insert(1, (artist, plain));
         }
@@ -89,6 +90,14 @@ pub fn match_key(title: &str) -> String {
         !has_word(inner, VERSION)
     })));
     if key.is_empty() { fold(title) } else { key }
+}
+
+/// The channel is one of several credited artists; the lyrics may be filed under another.
+fn push_co_artists(out: &mut Vec<(String, String)>, credit: &str, title: &str) {
+    let title = plain_title(title);
+    for name in artists(credit).into_iter().skip(1).take(2) {
+        push(out, &name, &title);
+    }
 }
 
 fn push(out: &mut Vec<(String, String)>, artist: &str, title: &str) {
@@ -153,8 +162,9 @@ fn is_version_tail(part: &str) -> bool {
     part.split_whitespace().count() <= 3 && has_word(part, VERSION)
 }
 
-fn without_version(title: &str) -> String {
-    let mut text = drop_brackets(title, |inner| has_word(inner, VERSION));
+/// The song name with every bracket and any "- Remix" tail removed: what a catalogue most likely lists.
+fn plain_title(title: &str) -> String {
+    let mut text = drop_brackets(title, |_| true);
     for dash in DASHES {
         if let Some((head, tail)) = text.rsplit_once(dash)
             && is_version_tail(tail)
@@ -162,7 +172,8 @@ fn without_version(title: &str) -> String {
             text = head.to_string();
         }
     }
-    text.trim().to_string()
+    text.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_string()
 }
 
 fn has_word(text: &str, words: &[&str]) -> bool {
@@ -206,18 +217,37 @@ fn drop_brackets(text: &str, drop: impl Fn(&str) -> bool) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+const CREDIT_SEPARATORS: &[&str] = &[",", "&", " x ", " X ", " và ", " ft ", " ft. ", " feat"];
+
 fn first_artist(artist: &str) -> String {
     let mut name = artist.trim();
     for tail in [" - Topic", "VEVO", " Official"] {
         name = name.strip_suffix(tail).unwrap_or(name).trim();
     }
     let mut end = name.len();
-    for sep in [",", "&", " x ", " X ", " và ", " ft ", " ft. ", " feat"] {
+    for sep in CREDIT_SEPARATORS {
         if let Some(i) = name.find(sep) {
             end = end.min(i);
         }
     }
     name[..end].trim().to_string()
+}
+
+/// Every name in a credit like "A x B, C".
+fn artists(credit: &str) -> Vec<String> {
+    let mut names = vec![credit.trim().to_string()];
+    for sep in CREDIT_SEPARATORS {
+        names = names
+            .iter()
+            .flat_map(|n| {
+                n.split(sep)
+                    .map(|p| p.trim().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    names.retain(|n| !n.is_empty());
+    names
 }
 
 #[cfg(test)]
@@ -226,7 +256,7 @@ mod tests {
 
     fn has(title: &str, channel: &str, artist: &str, song: &str) {
         let got = candidates(title, channel);
-        assert!(got.len() <= 3, "{got:?}");
+        assert!(got.len() <= MAX_CANDIDATES, "{got:?}");
         assert!(
             got.iter()
                 .any(|(a, t)| fold(a) == fold(artist) && match_key(t) == match_key(song)),
@@ -313,6 +343,46 @@ mod tests {
             "JustaTee",
             "She Neva Knows (CM1X REMIX)",
         );
+    }
+
+    #[test]
+    fn a_song_name_sharing_a_word_with_the_channel_is_not_the_artist() {
+        // "Lẽ" in the song and "Lê" in the channel fold to the same word
+        let got = candidates(
+            "Yêu Một Người Có Lẽ - Lou Hoàng - Miu Lê | Miu Lê Official",
+            "Miu Lê Official",
+        );
+        assert!(
+            got.contains(&("Lou Hoàng".into(), "Yêu Một Người Có Lẽ".into())),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn the_other_credited_artists_are_looked_up_too() {
+        // the channel is a co-credit, the lyrics may be filed under another one
+        let got = candidates(
+            "Phép Màu (Đàn Cá Gỗ OST) - Mounter x MAYDAYs, Minh Tốc | Official MV",
+            "Mounter",
+        );
+        assert!(
+            got.contains(&("MAYDAYs".into(), "Phép Màu".into())),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_subtitle_bracket_gets_its_own_bracket_free_lookup() {
+        let got = candidates(
+            "Gói Con Tim Làm Quà (Bò Sữa Bay OST) - Mounter x Nguyễn Hùng | Official MV",
+            "Mounter",
+        );
+        assert!(
+            got.contains(&("Mounter".into(), "Gói Con Tim Làm Quà".into())),
+            "{got:?}"
+        );
+        let got = candidates("(xuân): Hư không - Kha | EP tình", "Kha");
+        assert!(got.contains(&("Kha".into(), "Hư không".into())), "{got:?}");
     }
 
     #[test]
