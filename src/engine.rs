@@ -400,6 +400,9 @@ where
                 on_event(Event::LyricsStatus(format!("not aligned: {failure}")));
                 align = None;
             } else {
+                on_event(Event::LyricsStatus(format!(
+                    "listening failed ({failure}), trying again"
+                )));
                 a.next_try = Instant::now() + ALIGN_RETRY_DELAY;
             }
         }
