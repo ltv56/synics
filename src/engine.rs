@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -64,9 +64,10 @@ pub struct TimingView {
     pub auto_ms: Option<i64>,
     pub manual_ms: i64,
     pub total_ms: i64,
-    /// The line on the bar now and the one after it; empty when the bar shows nothing.
-    pub line: String,
-    pub next_line: String,
+    /// Every lyric line with words.
+    pub lines: Arc<[String]>,
+    /// Which of `lines` is being sung; none before the first.
+    pub current: Option<usize>,
 }
 
 /// What the user asks of the engine while it runs.
@@ -295,20 +296,27 @@ struct Align {
     busy: bool,
 }
 
+/// Index of the lyric line being sung at `pos`, counting only lines with words.
+fn current_line(lines: &[lrc::Line], pos: Duration) -> Option<usize> {
+    let sung = lines.iter().filter(|l| !l.text.is_empty());
+    sung.take_while(|l| l.time <= pos).count().checked_sub(1)
+}
+
+/// The lyric lines with words, as the timing window lists them.
+fn sung_text(lines: &[lrc::Line]) -> Arc<[String]> {
+    let sung = lines.iter().filter(|l| !l.text.is_empty());
+    sung.map(|l| l.text.clone()).collect()
+}
+
 fn timing_view(
     key: Option<&TrackKey>,
     lyrics: Option<&[lrc::Line]>,
     no_lyrics: bool,
     listening: bool,
     timing: &Timing,
-    display: &DisplayState,
+    lines: &Arc<[String]>,
+    current: Option<usize>,
 ) -> TimingView {
-    let (line, next_line) = match display {
-        DisplayState::Lines { primary, secondary } => {
-            (primary.clone(), secondary.clone().unwrap_or_default())
-        }
-        DisplayState::Hidden => Default::default(),
-    };
     let state = match key {
         None => TimingState::Nothing,
         Some(_) if lyrics.is_some() && listening => TimingState::Listening,
@@ -325,8 +333,8 @@ fn timing_view(
         auto_ms: timing.auto_ms,
         manual_ms: timing.manual_ms,
         total_ms: timing.total(),
-        line,
-        next_line,
+        lines: lines.clone(),
+        current,
     }
 }
 
@@ -390,6 +398,7 @@ where
     let mut current_key: Option<TrackKey> = None;
     let mut clock: Option<Clock> = None;
     let mut lyrics: Option<Vec<lrc::Line>> = None;
+    let mut text: Arc<[String]> = Arc::default();
     let mut timing = Timing::default();
     // set when a hand change is waiting to be written, to the time of the last change
     let mut unsaved: Option<Instant> = None;
@@ -417,6 +426,7 @@ where
                                 current_key = None;
                                 clock = None;
                                 lyrics = None;
+                                text = Arc::default();
                                 align = None;
                                 on_event(Event::LyricsStatus("no active media".into()));
                             }
@@ -437,6 +447,7 @@ where
                                 current_key = Some(key.clone());
                                 clock = Some(Clock::new(track));
                                 lyrics = None;
+                                text = Arc::default();
                                 no_lyrics = false;
                                 align = None;
                                 // read on each new track, so a hand edit needs no restart
@@ -502,6 +513,7 @@ where
                         "loaded {} timed lines",
                         found.lines.len()
                     )));
+                    text = sung_text(&found.lines);
                     lyrics = Some(found.lines);
                     if may_align && let Some(exe) = capture::browser_exe(&key.app) {
                         align = Some(Align {
@@ -599,13 +611,18 @@ where
             on_event(Event::Display(display));
         }
 
+        let current = match (&lyrics, &clock) {
+            (Some(lines), Some(c)) => current_line(lines, lyric_position(c.now(), timing.total())),
+            _ => None,
+        };
         let view = timing_view(
             current_key.as_ref(),
             lyrics.as_deref(),
             no_lyrics,
             align.is_some(),
             &timing,
-            &last_display,
+            &text,
+            current,
         );
         if last_view.as_ref() != Some(&view) {
             last_view = Some(view.clone());
@@ -644,7 +661,8 @@ mod tests {
             false,
             false,
             &Timing::default(),
-            &DisplayState::Hidden,
+            &Arc::default(),
+            None,
         );
         assert_eq!(v.state, TimingState::Nothing);
         assert_eq!(v.title, "");
@@ -654,13 +672,13 @@ mod tests {
     fn view_waits_for_lyrics_then_says_none_found() {
         let key = song("Spotify.exe");
         let t = Timing::default();
-        let wait = timing_view(Some(&key), None, false, false, &t, &DisplayState::Hidden);
+        let wait = timing_view(Some(&key), None, false, false, &t, &Arc::default(), None);
         assert_eq!(wait.state, TimingState::Loading);
         assert_eq!(
             (wait.title.as_str(), wait.artist.as_str()),
             ("Chờ chút", "Ngọt")
         );
-        let none = timing_view(Some(&key), None, true, false, &t, &DisplayState::Hidden);
+        let none = timing_view(Some(&key), None, true, false, &t, &Arc::default(), None);
         assert_eq!(none.state, TimingState::NoLyrics);
     }
 
@@ -675,7 +693,8 @@ mod tests {
             false,
             false,
             &t,
-            &DisplayState::Hidden,
+            &Arc::default(),
+            None,
         );
         assert_eq!(ready.state, TimingState::Ready);
         assert!(ready.browser);
@@ -685,29 +704,19 @@ mod tests {
             false,
             true,
             &t,
-            &DisplayState::Hidden,
+            &Arc::default(),
+            None,
         );
         assert_eq!(listening.state, TimingState::Listening);
     }
 
     #[test]
-    fn view_carries_the_lines_on_the_bar() {
-        let shown = DisplayState::Lines {
-            primary: "la la".into(),
-            secondary: Some("li li".into()),
-        };
+    fn view_carries_the_lyric_lines_and_which_one_is_sung() {
         let key = song("Chrome");
-        let v = timing_view(Some(&key), None, false, false, &Timing::default(), &shown);
-        assert_eq!((v.line.as_str(), v.next_line.as_str()), ("la la", "li li"));
-        let v = timing_view(
-            Some(&key),
-            None,
-            false,
-            false,
-            &Timing::default(),
-            &DisplayState::Hidden,
-        );
-        assert_eq!((v.line.as_str(), v.next_line.as_str()), ("", ""));
+        let text = sung_text(&some_lines());
+        let t = Timing::default();
+        let v = timing_view(Some(&key), None, false, false, &t, &text, Some(0));
+        assert_eq!((v.lines.len(), v.current), (1, Some(0)));
     }
 
     #[test]
@@ -724,7 +733,8 @@ mod tests {
             false,
             false,
             &t,
-            &DisplayState::Hidden,
+            &Arc::default(),
+            None,
         );
         assert!(!v.browser);
         let v = timing_view(
@@ -733,12 +743,28 @@ mod tests {
             false,
             false,
             &t,
-            &DisplayState::Hidden,
+            &Arc::default(),
+            None,
         );
         assert_eq!(
             (v.auto_ms, v.manual_ms, v.total_ms),
             (Some(-2000), 500, -1400)
         );
+    }
+
+    #[test]
+    fn the_current_line_counts_only_lines_with_words() {
+        let line = |s, text: &str| lrc::Line {
+            time: Duration::from_secs(s),
+            text: text.into(),
+        };
+        let lines = [line(10, "a"), line(20, ""), line(30, "b")];
+        let at = |s| current_line(&lines, Duration::from_secs(s));
+        assert_eq!(at(5), None);
+        assert_eq!(at(10), Some(0));
+        assert_eq!(at(25), Some(0));
+        assert_eq!(at(30), Some(1));
+        assert_eq!(at(999), Some(1));
     }
 
     fn secs(n: u64) -> Duration {

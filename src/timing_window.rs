@@ -29,7 +29,6 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -39,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW, PostMessageW, RegisterClassW, SW_RESTORE,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
-    WM_SETTINGCHANGE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WNDCLASSW,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -85,15 +84,15 @@ fn current_view() -> TimingView {
             auto_ms: None,
             manual_ms: 0,
             total_ms: 0,
-            line: String::new(),
-            next_line: String::new(),
+            lines: Default::default(),
+            current: None,
         })
 }
 
 /// What a frame needs, worked out from the latest view.
-fn frame() -> (Content, Layout) {
+fn frame(open: bool) -> (Content, Layout) {
     let content = ui::content(&current_view());
-    let layout = ui::layout(content.peek.is_some(), content.auto.is_some());
+    let layout = ui::layout(open, content.rows.iter().position(|r| r.current));
     (content, layout)
 }
 
@@ -112,78 +111,28 @@ impl Rgba {
         }
     }
 
-    fn with_alpha(self, a: f32) -> Self {
-        Self(self.0, self.1, self.2, (self.3 * a).min(1.0))
-    }
-
     fn colorref(self) -> COLORREF {
         COLORREF(u32::from(self.0) | u32::from(self.1) << 8 | u32::from(self.2) << 16)
     }
 }
 
-struct Palette {
-    dark: bool,
-    bg: Rgba,
-    surf: Rgba,
-    surf2: Rgba,
-    ink: Rgba,
-    mute: Rgba,
-    acc: Rgba,
-    soft: Rgba,
-    good: Rgba,
+const fn white(a: f32) -> Rgba {
+    Rgba(255, 255, 255, a)
 }
 
-fn palette(dark: bool) -> Palette {
-    if dark {
-        Palette {
-            dark,
-            bg: Rgba(0x23, 0x27, 0x30, 1.0),
-            surf: Rgba(255, 255, 255, 0.05),
-            surf2: Rgba(255, 255, 255, 0.09),
-            ink: Rgba(0xf4, 0xf5, 0xf8, 1.0),
-            mute: Rgba(0xa6, 0xad, 0xbb, 1.0),
-            acc: Rgba(0x8a, 0xb4, 0xff, 1.0),
-            soft: Rgba(0x8a, 0xb4, 0xff, 0.14),
-            good: Rgba(0x86, 0xe3, 0xab, 1.0),
-        }
-    } else {
-        Palette {
-            dark,
-            bg: Rgba(0xf0, 0xf2, 0xf9, 1.0),
-            surf: Rgba(255, 255, 255, 0.9),
-            surf2: Rgba(255, 255, 255, 1.0),
-            ink: Rgba(0x1b, 0x1e, 0x27, 1.0),
-            mute: Rgba(0x5f, 0x66, 0x77, 1.0),
-            acc: Rgba(0x3b, 0x6c, 0xf0, 1.0),
-            soft: Rgba(0x3b, 0x6c, 0xf0, 0.12),
-            good: Rgba(0x17, 0x80, 0x3f, 1.0),
-        }
-    }
-}
-
-/// Windows' "app mode" setting; dark when it cannot be read.
-fn system_is_dark() -> bool {
-    let mut data = 1u32;
-    let mut size = size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut data as *mut u32 as *mut c_void),
-            Some(&mut size),
-        )
-    };
-    status.is_err() || data == 0
-}
+const BG: Rgba = Rgba(0x1b, 0x1b, 0x1d, 1.0);
+const INK: Rgba = white(1.0);
+const MUTE: Rgba = white(0.66);
+const FAINT: Rgba = white(0.40);
+const FILL: Rgba = white(0.10);
+const HOVER: Rgba = white(0.18);
+const PRESS: Rgba = white(0.28);
 
 /// Colours the title bar like the body. Older Windows ignores what it does not know.
-fn style_title_bar(hwnd: HWND, pal: &Palette) {
-    let dark = BOOL::from(pal.dark);
-    let bg = pal.bg.colorref();
-    let ink = pal.ink.colorref();
+fn style_title_bar(hwnd: HWND, bg: Rgba) {
+    let dark = BOOL::from(true);
+    let bg = bg.colorref();
+    let ink = INK.colorref();
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -211,12 +160,12 @@ fn style_title_bar(hwnd: HWND, pal: &Palette) {
 struct Fonts {
     title: IDWriteTextFormat,
     small: IDWriteTextFormat,
-    chip: IDWriteTextFormat,
-    peek: IDWriteTextFormat,
+    line: IDWriteTextFormat,
+    current: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
-    big: IDWriteTextFormat,
+    step: IDWriteTextFormat,
+    value: IDWriteTextFormat,
     centered: IDWriteTextFormat,
-    button: IDWriteTextFormat,
     note: IDWriteTextFormat,
 }
 
@@ -225,7 +174,8 @@ struct WindowData {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     fonts: Fonts,
-    dark: Cell<bool>,
+    /// Whether the drawer under the buttons is showing.
+    open: Cell<bool>,
     hover: Cell<Option<Button>>,
     pressed: Cell<Option<Button>>,
     tracking: Cell<bool>,
@@ -272,22 +222,22 @@ impl WindowData {
             let (no_wrap, wrap) = (DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP);
             let (normal, semi) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
             let fonts = Fonts {
-                title: make_format(&dwrite, 14.0, semi, lead, no_wrap)?,
+                title: make_format(&dwrite, 13.0, semi, lead, no_wrap)?,
                 small: make_format(&dwrite, 12.0, normal, lead, no_wrap)?,
-                chip: make_format(&dwrite, 11.0, semi, mid, no_wrap)?,
-                peek: make_format(&dwrite, 15.0, semi, lead, no_wrap)?,
-                glyph: make_format(&dwrite, 22.0, normal, mid, no_wrap)?,
-                big: make_format(&dwrite, 38.0, semi, mid, no_wrap)?,
+                line: make_format(&dwrite, 16.0, semi, lead, no_wrap)?,
+                current: make_format(&dwrite, 21.0, semi, lead, wrap)?,
+                glyph: make_format(&dwrite, 18.0, normal, mid, no_wrap)?,
+                step: make_format(&dwrite, 12.0, normal, mid, no_wrap)?,
+                value: make_format(&dwrite, 14.0, semi, mid, no_wrap)?,
                 centered: make_format(&dwrite, 12.0, normal, mid, no_wrap)?,
-                button: make_format(&dwrite, 13.0, normal, mid, no_wrap)?,
-                note: make_format(&dwrite, 12.0, normal, mid, wrap)?,
+                note: make_format(&dwrite, 13.0, normal, mid, wrap)?,
             };
             Ok(Self {
                 commands,
                 factory,
                 dwrite,
                 fonts,
-                dark: Cell::new(system_is_dark()),
+                open: Cell::new(false),
                 hover: Cell::new(None),
                 pressed: Cell::new(None),
                 tracking: Cell::new(false),
@@ -310,8 +260,7 @@ impl WindowData {
     }
 
     fn paint(&self, hwnd: HWND, hdc: HDC) -> Result<()> {
-        let pal = palette(self.dark.get());
-        let (content, layout) = frame();
+        let (content, layout) = frame(self.open.get());
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
 
         let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -330,104 +279,88 @@ impl WindowData {
             GetClientRect(hwnd, &mut client)?;
             let target = self.factory.CreateDCRenderTarget(&props)?;
             target.BindDC(hdc, &client)?;
-            let brush = target.CreateSolidColorBrush(&pal.bg.d2d(), None)?;
+            let brush = target.CreateSolidColorBrush(&BG.d2d(), None)?;
             target.BeginDraw();
-            target.Clear(Some(&pal.bg.d2d()));
+            target.Clear(Some(&BG.d2d()));
             let pen = Pen {
                 target: &target,
                 brush: &brush,
             };
-            self.draw(&pen, &pal, &content, &layout);
+            self.draw(&pen, &content, &layout);
             target.EndDraw(None, None)
         }
     }
 
-    fn draw(&self, pen: &Pen, pal: &Palette, c: &Content, l: &Layout) {
+    fn draw(&self, pen: &Pen, c: &Content, l: &Layout) {
         let f = &self.fonts;
-        pen.round(l.card1, 16.0, pal.surf);
-        pen.round(l.art, 12.0, pal.soft);
-        pen.text("♪", &f.glyph, l.art, pal.acc);
-        pen.text(&c.title, &f.title, l.title, pal.ink);
-        pen.text(&c.subtitle, &f.small, l.subtitle, pal.mute);
-        if let Some(chip) = &c.chip {
-            pen.round(l.chip, l.chip.h() / 2.0, pal.soft);
-            pen.text(chip, &f.chip, l.chip, pal.acc);
-        }
-        if let (Some(peek), Some((line, next))) = (l.peek, &c.peek) {
-            pen.round(peek, 14.0, pal.soft);
-            pen.text(line, &f.peek, l.peek_line, pal.ink);
-            pen.text(next, &f.small, l.peek_next, pal.mute);
-        }
+        pen.round(l.art, 6.0, FILL);
+        pen.text("♪", &f.glyph, l.art, MUTE);
+        pen.text(&c.title, &f.title, l.title, INK);
+        pen.text(&c.subtitle, &f.small, l.subtitle, MUTE);
 
-        pen.round(l.card2, 16.0, pal.surf);
-        if let (Some(row), Some((plain, value))) = (l.auto_row, &c.auto) {
-            pen.text(plain, &f.small, row, pal.mute);
-            if !value.is_empty() {
-                let shifted = Rect {
-                    l: row.l + self.text_width(plain, &f.small),
-                    ..row
-                };
-                pen.text(value, &f.small, shifted, pal.good);
-            }
-        }
-        let number_color = if c.enabled { pal.ink } else { pal.mute };
-        pen.text(&c.number, &f.big, l.number, number_color);
-        pen.text(&c.words, &f.centered, l.words, pal.mute);
-
-        for ms in Button::STEPS {
-            let button = Button::Step(ms);
-            let rect = l.button_rect(button);
-            let (fill, text) = self.button_look(button, c.enabled, pal, pal.surf2, pal.ink);
-            pen.round(rect, rect.h() / 2.0, fill);
-            pen.text(&button.label(), &f.button, rect, text);
+        for (row, rect) in c.rows.iter().zip(l.rows) {
+            let (fmt, color) = match row.current {
+                true => (&f.current, INK),
+                false => (&f.line, FAINT),
+            };
+            pen.text(&row.text, fmt, rect, color);
         }
 
         if c.enabled {
-            if let Some(total) = &c.total {
-                let name = "Total ";
-                pen.text(name, &f.small, l.foot, pal.mute);
-                let shifted = Rect {
-                    l: l.foot.l + self.text_width(name, &f.small),
-                    ..l.foot
+            let pill = Rect {
+                r: l.plus.r,
+                ..l.minus
+            };
+            pen.round(pill, pill.h() / 2.0, FILL);
+            pen.text(&c.words, &f.value, l.value, INK);
+            for (rect, button) in l.buttons() {
+                let (rest, fmt) = match button {
+                    Button::Step(ms) if ms.abs() == 500 => (FILL, &f.step),
+                    Button::Step(_) => (white(0.0), &f.glyph),
+                    _ => (white(0.0), &f.centered),
                 };
-                pen.text(total, &f.title, shifted, pal.ink);
+                pen.round(rect, rect.h() / 2.0, self.fill(button, rest));
+                pen.text(&button.label(), fmt, rect, INK);
             }
-            let none = Rgba(0, 0, 0, 0.0);
-            let (fill, text) = self.button_look(Button::Reset, true, pal, none, pal.acc);
-            pen.round(l.reset, l.reset.h() / 2.0, fill);
-            pen.text(&Button::Reset.label(), &f.button, l.reset, text);
         } else if let Some(note) = &c.note {
-            pen.text(note, &f.note, l.foot, pal.mute);
+            let area = if c.rows.is_empty() { l.lines } else { l.foot };
+            pen.text(note, &f.note, area, MUTE);
         }
 
-        pen.text(
-            "Hotkeys Ctrl+Alt+← / → nudge 0.5 s",
-            &f.centered,
-            l.hint,
-            pal.mute,
-        );
+        let Some(d) = l.drawer.as_ref().filter(|_| c.enabled) else {
+            return;
+        };
+        pen.round(d.rule, 0.0, FILL);
+        if let Some((plain, value)) = &c.auto {
+            self.labelled(pen, d.auto, plain, value);
+        }
+        if let Some(total) = &c.total {
+            self.labelled(pen, d.total, "Total ", total);
+        }
+        pen.text("Big step", &f.small, d.big, MUTE);
+        pen.text("Ctrl+Alt+← / → nudges 0.5 s", &f.small, d.hint, FAINT);
     }
 
-    /// Fill and text colour of a button given hover, press and whether it works at all.
-    fn button_look(
-        &self,
-        button: Button,
-        enabled: bool,
-        pal: &Palette,
-        rest: Rgba,
-        ink: Rgba,
-    ) -> (Rgba, Rgba) {
-        if !enabled {
-            return (pal.surf, ink.with_alpha(0.4));
+    /// A muted name with its value in bright, on one row.
+    fn labelled(&self, pen: &Pen, row: Rect, name: &str, value: &str) {
+        let f = &self.fonts;
+        pen.text(name, &f.small, row, MUTE);
+        let after = Rect {
+            l: row.l + self.text_width(name, &f.small),
+            ..row
+        };
+        pen.text(value, &f.title, after, INK);
+    }
+
+    /// Fill of a button given hover and press.
+    fn fill(&self, button: Button, rest: Rgba) -> Rgba {
+        if self.hover.get() != Some(button) {
+            return rest;
         }
-        let hot = self.hover.get() == Some(button);
-        if hot && self.pressed.get() == Some(button) {
-            return (pal.soft.with_alpha(2.0), pal.acc);
+        match self.pressed.get() == Some(button) {
+            true => PRESS,
+            false => HOVER,
         }
-        if hot {
-            return (pal.soft, pal.acc);
-        }
-        (rest, ink)
     }
 }
 
@@ -504,7 +437,6 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
     }
 
     let data = Box::new(WindowData::new(commands)?);
-    let dark = data.dark.get();
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let class_name = w!("SynicsTimingWindow");
     let wc = WNDCLASSW {
@@ -519,7 +451,7 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
         RegisterClassW(&wc);
     }
 
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let style = style();
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -529,7 +461,7 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             ui::WIDTH as i32,
-            ui::layout(true, true).height as i32,
+            ui::layout(false, None).height as i32,
             None,
             None,
             Some(hinstance.into()),
@@ -539,8 +471,8 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
     unsafe {
         // the window owns the data, freed in WM_NCDESTROY
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
-        style_title_bar(hwnd, &palette(dark));
-        fit_client_size(hwnd, style);
+        style_title_bar(hwnd, BG);
+        fit_client_size(hwnd, style, ui::layout(false, None).height);
         WINDOW.store(hwnd.0 as isize, Ordering::Release);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -548,8 +480,24 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
     Ok(())
 }
 
+impl WindowData {
+    fn click(&self, hwnd: HWND, button: Button) {
+        if let Some(command) = button.command() {
+            let _ = self.commands.send(command);
+            return;
+        }
+        self.open.set(!self.open.get());
+        let height = ui::layout(self.open.get(), None).height;
+        unsafe { fit_client_size(hwnd, style(), height) };
+    }
+}
+
+fn style() -> WINDOW_STYLE {
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU
+}
+
 /// Sizes the outer window so the client area is the layout size at the window's DPI.
-unsafe fn fit_client_size(hwnd: HWND, style: WINDOW_STYLE) {
+unsafe fn fit_client_size(hwnd: HWND, style: WINDOW_STYLE, height: f32) {
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = |dip: f32| (dip * dpi as f32 / 96.0).ceil() as i32;
@@ -557,7 +505,7 @@ unsafe fn fit_client_size(hwnd: HWND, style: WINDOW_STYLE) {
             left: 0,
             top: 0,
             right: scale(ui::WIDTH),
-            bottom: scale(ui::layout(true, true).height),
+            bottom: scale(height),
         };
         let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WS_EX_APPWINDOW, dpi);
         let _ = SetWindowPos(
@@ -616,7 +564,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = point_in_dips(hwnd, lparam);
-            let (content, layout) = frame();
+            let (content, layout) = frame(data.open.get());
             let over = layout.hit(x, y, content.enabled);
             if over != data.hover.get() {
                 data.hover.set(over);
@@ -645,7 +593,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = point_in_dips(hwnd, lparam);
-            let (content, layout) = frame();
+            let (content, layout) = frame(data.open.get());
             let down = layout.hit(x, y, content.enabled);
             data.pressed.set(down);
             if down.is_some() {
@@ -658,14 +606,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             let (x, y) = point_in_dips(hwnd, lparam);
-            let (content, layout) = frame();
+            let (content, layout) = frame(data.open.get());
             let up = layout.hit(x, y, content.enabled);
             let down = data.pressed.take();
             unsafe {
                 let _ = ReleaseCapture();
             }
             if let (Some(button), true) = (up, up == down) {
-                let _ = data.commands.send(button.command());
+                data.click(hwnd, button);
             }
             redraw(hwnd);
             LRESULT(0)
@@ -675,15 +623,6 @@ unsafe extern "system" fn wnd_proc(
                 redraw(hwnd);
             }
             LRESULT(0)
-        }
-        WM_SETTINGCHANGE => {
-            let dark = system_is_dark();
-            if dark != data.dark.get() {
-                data.dark.set(dark);
-                style_title_bar(hwnd, &palette(dark));
-                redraw(hwnd);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_DPICHANGED => {
             // Windows suggests the new outer rectangle for the new DPI

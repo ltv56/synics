@@ -25,114 +25,130 @@ impl Rect {
     }
 }
 
-pub const WIDTH: f32 = 348.0;
-const PAD: f32 = 14.0;
-const GAP: f32 = 10.0;
+pub const WIDTH: f32 = 360.0;
+/// Lyric lines on screen at once.
+pub const ROWS: usize = 5;
+const SIDE: f32 = 18.0;
+const ROW_H: f32 = 34.0;
+const CURRENT_H: f32 = 62.0;
+const LINES_TOP: f32 = 68.0;
+/// The same whichever row is the current one, so the window never jumps.
+const LINES_H: f32 = (ROWS - 1) as f32 * ROW_H + CURRENT_H;
+const SMALL_STEP: i64 = 100;
+const BIG_STEP: i64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Step(i64),
     Reset,
+    More,
 }
 
 impl Button {
-    pub const STEPS: [i64; 4] = [-500, -100, 100, 500];
-
-    pub fn command(self) -> Command {
+    /// `None` for buttons that only change the window.
+    pub fn command(self) -> Option<Command> {
         match self {
-            Button::Step(ms) => Command::Nudge(ms),
-            Button::Reset => Command::ResetManual,
+            Button::Step(ms) => Some(Command::Nudge(ms)),
+            Button::Reset => Some(Command::ResetManual),
+            Button::More => None,
         }
     }
 
     pub fn label(self) -> String {
         match self {
+            Button::Step(ms) if ms.abs() == SMALL_STEP => (if ms < 0 { "−" } else { "+" }).into(),
             Button::Step(ms) => format!(
                 "{}{:.1}",
                 if ms < 0 { '−' } else { '+' },
                 ms.abs() as f64 / 1000.0
             ),
             Button::Reset => "Reset".into(),
+            Button::More => "•••".into(),
         }
     }
 }
 
-/// Positions for one frame. `show_peek` and `show_auto` say which optional rows exist.
+/// Positions for one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
-    pub card1: Rect,
     pub art: Rect,
     pub title: Rect,
     pub subtitle: Rect,
-    pub chip: Rect,
-    pub peek: Option<Rect>,
-    pub peek_line: Rect,
-    pub peek_next: Rect,
-    pub card2: Rect,
-    pub auto_row: Option<Rect>,
-    pub number: Rect,
-    pub words: Rect,
-    pub steps: [Rect; 4],
-    pub foot: Rect,
+    /// The area the lyric rows live in.
+    pub lines: Rect,
+    pub rows: [Rect; ROWS],
+    pub minus: Rect,
+    pub value: Rect,
+    pub plus: Rect,
     pub reset: Rect,
-    pub hint: Rect,
+    pub more: Rect,
+    /// Where the pill row sits; a note goes here while the buttons are off.
+    pub foot: Rect,
+    pub drawer: Option<Drawer>,
     pub height: f32,
 }
 
-pub fn layout(show_peek: bool, show_auto: bool) -> Layout {
-    let inner_l = GAP + PAD;
-    let inner_r = WIDTH - GAP - PAD;
-    let card_l = GAP;
-    let card_r = WIDTH - GAP;
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drawer {
+    pub rule: Rect,
+    pub auto: Rect,
+    pub total: Rect,
+    pub big: Rect,
+    pub big_minus: Rect,
+    pub big_plus: Rect,
+    pub hint: Rect,
+}
 
-    let top = GAP;
-    let now_t = top + PAD;
-    let now_b = now_t + 46.0;
-    let peek_t = now_b + 12.0;
-    let peek_b = peek_t + 56.0;
-    let card1_b = if show_peek { peek_b } else { now_b } + PAD;
-    let peek = show_peek.then(|| Rect::new(inner_l, peek_t, inner_r, peek_b));
-
-    let card2_t = card1_b + GAP;
-    let mut y = card2_t + PAD;
-    let auto_row = show_auto.then(|| Rect::new(inner_l, y, inner_r, y + 24.0));
-    if show_auto {
-        y += 24.0 + 12.0;
-    }
-    let number = Rect::new(inner_l, y, inner_r, y + 44.0);
-    let words = Rect::new(inner_l, y + 44.0, inner_r, y + 62.0);
-    y += 62.0 + 12.0;
-    let gap = 8.0;
-    let bw = (inner_r - inner_l - 3.0 * gap) / 4.0;
-    let steps = std::array::from_fn(|i| {
-        let l = inner_l + i as f32 * (bw + gap);
-        Rect::new(l, y, l + bw, y + 36.0)
+/// `open` shows the drawer; `current_row` is the row that gets the tall slot.
+pub fn layout(open: bool, current_row: Option<usize>) -> Layout {
+    let right = WIDTH - SIDE;
+    let mut y = LINES_TOP;
+    let rows = std::array::from_fn(|i| {
+        let h = if current_row == Some(i) {
+            CURRENT_H
+        } else {
+            ROW_H
+        };
+        let row = Rect::new(SIDE, y, right, y + h);
+        y += h;
+        row
     });
-    y += 36.0 + 12.0;
-    let foot = Rect::new(inner_l, y, inner_r, y + 34.0);
-    let reset = Rect::new(inner_r - 64.0, y + 2.0, inner_r, y + 32.0);
-    let card2_b = foot.b + PAD;
-
-    let hint = Rect::new(card_l, card2_b + GAP, card_r, card2_b + GAP + 18.0);
-
+    let lines = Rect::new(SIDE, LINES_TOP, right, LINES_TOP + LINES_H);
+    let t = lines.b + 10.0;
+    let foot = Rect::new(SIDE, t, right, t + 36.0);
+    let drawer = open.then(|| {
+        let rule = Rect::new(0.0, foot.b + 14.0, WIDTH, foot.b + 15.0);
+        let row = |i: f32| {
+            let t = rule.b + 8.0 + i * 34.0;
+            Rect::new(SIDE, t, right, t + 30.0)
+        };
+        let big = row(2.0);
+        let chip = |r: f32| Rect::new(r - 52.0, big.t + 3.0, r, big.b - 3.0);
+        Drawer {
+            rule,
+            auto: row(0.0),
+            total: row(1.0),
+            big,
+            big_minus: chip(right - 58.0),
+            big_plus: chip(right),
+            hint: Rect::new(SIDE, big.b + 6.0, right, big.b + 24.0),
+        }
+    });
+    let height = drawer.as_ref().map_or(foot.b + 18.0, |d| d.hint.b + 14.0);
     Layout {
-        card1: Rect::new(card_l, top, card_r, card1_b),
-        art: Rect::new(inner_l, now_t, inner_l + 46.0, now_b),
-        title: Rect::new(inner_l + 58.0, now_t + 2.0, inner_r - 84.0, now_t + 22.0),
-        subtitle: Rect::new(inner_l + 58.0, now_t + 24.0, inner_r - 84.0, now_t + 42.0),
-        chip: Rect::new(inner_r - 76.0, now_t + 12.0, inner_r, now_t + 34.0),
-        peek,
-        peek_line: Rect::new(inner_l + 14.0, peek_t + 9.0, inner_r - 14.0, peek_t + 31.0),
-        peek_next: Rect::new(inner_l + 14.0, peek_t + 31.0, inner_r - 14.0, peek_t + 49.0),
-        card2: Rect::new(card_l, card2_t, card_r, card2_b),
-        auto_row,
-        number,
-        words,
-        steps,
+        art: Rect::new(SIDE, 16.0, SIDE + 64.0, 52.0),
+        title: Rect::new(SIDE + 76.0, 14.0, right, 34.0),
+        subtitle: Rect::new(SIDE + 76.0, 34.0, right, 52.0),
+        lines,
+        rows,
+        minus: Rect::new(SIDE, t, SIDE + 40.0, t + 36.0),
+        value: Rect::new(SIDE + 40.0, t, SIDE + 150.0, t + 36.0),
+        plus: Rect::new(SIDE + 150.0, t, SIDE + 190.0, t + 36.0),
+        reset: Rect::new(right - 108.0, t + 3.0, right - 52.0, t + 33.0),
+        more: Rect::new(right - 44.0, t + 3.0, right, t + 33.0),
         foot,
-        reset,
-        hint,
-        height: hint.b + GAP,
+        drawer,
+        height,
     }
 }
 
@@ -142,36 +158,26 @@ impl Layout {
         if !enabled {
             return None;
         }
-        if self.reset.contains(x, y) {
-            return Some(Button::Reset);
-        }
-        self.steps
-            .iter()
-            .zip(Button::STEPS)
+        self.buttons()
+            .into_iter()
             .find(|(rect, _)| rect.contains(x, y))
-            .map(|(_, ms)| Button::Step(ms))
+            .map(|(_, button)| button)
     }
 
-    pub fn button_rect(&self, button: Button) -> Rect {
-        match button {
-            Button::Reset => self.reset,
-            Button::Step(ms) => {
-                let i = Button::STEPS.iter().position(|s| *s == ms).unwrap_or(0);
-                self.steps[i]
-            }
+    /// Every button on screen with its place.
+    pub fn buttons(&self) -> Vec<(Rect, Button)> {
+        let mut all = vec![
+            (self.minus, Button::Step(-SMALL_STEP)),
+            (self.plus, Button::Step(SMALL_STEP)),
+            (self.reset, Button::Reset),
+            (self.more, Button::More),
+        ];
+        if let Some(d) = &self.drawer {
+            all.push((d.big_minus, Button::Step(-BIG_STEP)));
+            all.push((d.big_plus, Button::Step(BIG_STEP)));
         }
+        all
     }
-}
-
-/// "+0.3 s", "−1.5 s", "0.0 s"; positive means lyrics earlier.
-pub fn signed(ms: i64) -> String {
-    let tenths = (ms as f64 / 100.0).round() as i64;
-    let sign = match tenths {
-        0 => "",
-        t if t > 0 => "+",
-        _ => "−",
-    };
-    format!("{sign}{:.1} s", tenths.abs() as f64 / 10.0)
 }
 
 /// "On time", "0.3 s earlier", "5.1 s later".
@@ -215,33 +221,55 @@ pub fn app_label(app: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub text: String,
+    pub current: bool,
+}
+
 /// Everything the window prints, decided from the engine's view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Content {
     pub title: String,
     pub subtitle: String,
-    pub chip: Option<String>,
-    pub peek: Option<(String, String)>,
+    pub rows: Vec<Row>,
+    pub enabled: bool,
+    /// The hand shift, in words.
+    pub words: String,
     /// The auto row: a plain part and a highlighted value. `None` hides the row.
     pub auto: Option<(String, String)>,
-    pub number: String,
-    pub words: String,
-    pub enabled: bool,
     pub total: Option<String>,
     pub note: Option<String>,
 }
 
+/// The lines around the sung one, keeping it in the middle where the song allows.
+fn rows(lines: &[String], current: Option<usize>) -> Vec<Row> {
+    let start = current
+        .unwrap_or(0)
+        .saturating_sub(ROWS / 2)
+        .min(lines.len().saturating_sub(ROWS));
+    let shown = lines.iter().enumerate().skip(start).take(ROWS);
+    shown
+        .map(|(i, text)| Row {
+            text: text.clone(),
+            current: current == Some(i),
+        })
+        .collect()
+}
+
 pub fn content(view: &TimingView) -> Content {
-    let chip = app_label(&view.app);
+    let player = app_label(&view.app);
+    let subtitle = match view.artist.as_str() {
+        "" => player.clone(),
+        artist => format!("{artist} · {player}"),
+    };
     let mut c = Content {
         title: view.title.clone(),
-        subtitle: view.artist.clone(),
-        chip: Some(chip.clone()),
-        peek: None,
-        auto: None,
-        number: "—".into(),
-        words: String::new(),
+        subtitle,
+        rows: rows(&view.lines, view.current),
         enabled: false,
+        words: String::new(),
+        auto: None,
         total: None,
         note: None,
     };
@@ -249,31 +277,24 @@ pub fn content(view: &TimingView) -> Content {
         TimingState::Nothing => {
             c.title = "Nothing is playing".into();
             c.subtitle.clear();
-            c.chip = None;
             c.note = Some("Play a song to adjust its timing.".into());
-            return c;
         }
         TimingState::Loading => c.note = Some("Looking for lyrics…".into()),
         TimingState::NoLyrics => c.note = Some("Timing needs lyrics.".into()),
         TimingState::Listening => {
-            c.auto = Some((format!("Listening to {chip}…"), String::new()));
-            c.note = Some("8 s of sound, then Shazam. Keep the video playing.".into());
+            c.note = Some(format!("Listening to {player}… keep the video playing."));
         }
         TimingState::Ready => {
             c.enabled = true;
-            c.number = signed(view.manual_ms);
             c.words = words(view.manual_ms);
             if view.browser {
                 c.auto = Some(match view.auto_ms {
                     Some(auto) => ("Auto-aligned ".into(), words(auto)),
                     None => ("Not aligned yet".into(), String::new()),
                 });
-                c.total = Some(words(view.total_ms));
             }
+            c.total = Some(words(view.total_ms));
         }
-    }
-    if !view.line.is_empty() {
-        c.peek = Some((view.line.clone(), view.next_line.clone()));
     }
     c
 }
@@ -292,17 +313,17 @@ mod tests {
             auto_ms: Some(-5_100),
             manual_ms: 300,
             total_ms: -4_800,
-            line: "Đèn đầu ngõ".into(),
-            next_line: "Mưa rơi".into(),
+            lines: (0..8).map(|i| format!("line {i}")).collect(),
+            current: Some(3),
         }
+    }
+
+    fn middle(r: Rect) -> (f32, f32) {
+        ((r.l + r.r) / 2.0, (r.t + r.b) / 2.0)
     }
 
     #[test]
     fn numbers_read_like_the_mock() {
-        assert_eq!(signed(300), "+0.3 s");
-        assert_eq!(signed(-1_500), "−1.5 s");
-        assert_eq!(signed(0), "0.0 s");
-        assert_eq!(signed(40), "0.0 s");
         assert_eq!(words(300), "0.3 s earlier");
         assert_eq!(words(-5_100), "5.1 s later");
         assert_eq!(words(0), "On time");
@@ -338,15 +359,32 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_with_a_measurement_shows_auto_and_total() {
+    fn five_lines_keep_the_sung_one_in_the_middle() {
+        let lines: Vec<String> = (0..8).map(|i| i.to_string()).collect();
+        let shown = |current| {
+            let rows = rows(&lines, current);
+            let texts: String = rows.iter().map(|r| r.text.as_str()).collect();
+            (texts, rows.iter().position(|r| r.current))
+        };
+        assert_eq!(shown(Some(3)), ("12345".into(), Some(2)));
+        assert_eq!(shown(None), ("01234".into(), None));
+        assert_eq!(shown(Some(0)), ("01234".into(), Some(0)));
+        assert_eq!(shown(Some(7)), ("34567".into(), Some(4)));
+        assert_eq!(rows(&lines[..2], Some(1)).len(), 2);
+        assert!(rows(&[], None).is_empty());
+    }
+
+    #[test]
+    fn a_browser_shows_auto_and_total_and_spotify_only_total() {
         let c = content(&view(TimingState::Ready, "Chrome", true));
         assert!(c.enabled);
-        assert_eq!(c.number, "+0.3 s");
         assert_eq!(c.words, "0.3 s earlier");
         assert_eq!(c.auto, Some(("Auto-aligned ".into(), "5.1 s later".into())));
         assert_eq!(c.total.as_deref(), Some("4.8 s later"));
-        assert_eq!(c.peek, Some(("Đèn đầu ngõ".into(), "Mưa rơi".into())));
-        assert_eq!(c.chip.as_deref(), Some("Chrome"));
+        assert_eq!(c.subtitle, "MONSTAR · Chrome");
+        let c = content(&view(TimingState::Ready, "Spotify.exe", false));
+        assert_eq!(c.auto, None);
+        assert!(c.total.is_some());
     }
 
     #[test]
@@ -358,14 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn spotify_has_no_auto_row_and_no_total() {
-        let c = content(&view(TimingState::Ready, "Spotify.exe", false));
-        assert!(c.enabled);
-        assert_eq!((c.auto, c.total), (None, None));
-    }
-
-    #[test]
-    fn buttons_are_off_until_the_lyrics_are_ready() {
+    fn buttons_are_off_until_the_lyrics_are_ready_and_a_note_says_why() {
         for state in [
             TimingState::Loading,
             TimingState::NoLyrics,
@@ -374,70 +405,53 @@ mod tests {
         ] {
             let c = content(&view(state, "Chrome", true));
             assert!(!c.enabled, "{state:?}");
-            assert_eq!(c.number, "—", "{state:?}");
             assert!(c.note.is_some(), "{state:?}");
             assert_eq!(c.total, None, "{state:?}");
         }
-    }
-
-    #[test]
-    fn listening_names_the_browser_and_nothing_playing_has_no_chip() {
-        let c = content(&view(TimingState::Listening, "Chrome", true));
-        assert_eq!(c.auto, Some(("Listening to Chrome…".into(), String::new())));
         let c = content(&view(TimingState::Nothing, "", false));
-        assert_eq!((c.title.as_str(), c.chip), ("Nothing is playing", None));
+        assert_eq!(
+            (c.title.as_str(), c.subtitle.as_str()),
+            ("Nothing is playing", "")
+        );
     }
 
     #[test]
-    fn no_lines_on_the_bar_means_no_preview() {
-        let mut v = view(TimingState::Ready, "Spotify.exe", false);
-        v.line.clear();
-        assert_eq!(content(&v).peek, None);
-    }
-
-    #[test]
-    fn layout_stacks_without_overlap() {
-        for (peek, auto) in [(true, true), (true, false), (false, true), (false, false)] {
-            let l = layout(peek, auto);
-            assert!(l.card1.b < l.card2.t);
-            assert!(l.card2.b < l.hint.t);
-            assert!(l.hint.b < l.height);
-            assert!(l.steps.windows(2).all(|p| p[0].r < p[1].l));
-            assert!(l.steps[3].r <= l.card2.r);
-            assert!(l.foot.b < l.card2.b);
-            assert_eq!(l.peek.is_some(), peek);
-            assert_eq!(l.auto_row.is_some(), auto);
+    fn layout_keeps_one_height_and_opens_downwards() {
+        let closed = layout(false, Some(2));
+        assert_eq!(closed.height, layout(false, None).height);
+        for row in 0..ROWS {
+            let l = layout(false, Some(row));
+            assert_eq!(closed.height, l.height);
+            assert!(l.rows.windows(2).all(|p| p[0].b <= p[1].t));
+            assert!(l.rows[ROWS - 1].b <= l.foot.t);
         }
-        let with = layout(true, true);
-        let without = layout(true, false);
-        assert!(with.height > without.height);
+        let open = layout(true, Some(2));
+        assert!(open.height > closed.height);
+        let d = open.drawer.expect("open");
+        assert!(d.rule.t > open.foot.b);
+        assert!(d.big_minus.r < d.big_plus.l && d.big_plus.r <= WIDTH);
+        assert!(d.hint.b < open.height);
     }
 
     #[test]
     fn a_click_finds_the_button_under_it_only_while_enabled() {
-        let l = layout(true, true);
-        let at = |r: Rect| ((r.l + r.r) / 2.0, (r.t + r.b) / 2.0);
-        let (x, y) = at(l.steps[0]);
-        assert_eq!(l.hit(x, y, true), Some(Button::Step(-500)));
-        assert_eq!(l.hit(x, y, false), None);
-        let (x, y) = at(l.steps[3]);
-        assert_eq!(l.hit(x, y, true), Some(Button::Step(500)));
-        let (x, y) = at(l.reset);
-        assert_eq!(l.hit(x, y, true), Some(Button::Reset));
-        // the gap between two step buttons and the big number are not buttons
-        let gap_x = (l.steps[0].r + l.steps[1].l) / 2.0;
-        assert_eq!(l.hit(gap_x, l.steps[0].t + 5.0, true), None);
-        let (x, y) = at(l.number);
+        let l = layout(true, Some(2));
+        for (rect, button) in l.buttons() {
+            let (x, y) = middle(rect);
+            assert_eq!(l.hit(x, y, true), Some(button));
+            assert_eq!(l.hit(x, y, false), None);
+        }
+        let (x, y) = middle(l.value);
         assert_eq!(l.hit(x, y, true), None);
+        assert_eq!(layout(false, None).buttons().len(), 4);
     }
 
     #[test]
     fn buttons_send_the_commands_they_say() {
-        assert_eq!(Button::Step(-100).command(), Command::Nudge(-100));
-        assert_eq!(Button::Reset.command(), Command::ResetManual);
-        assert_eq!(Button::Step(-500).label(), "−0.5");
-        assert_eq!(Button::Step(100).label(), "+0.1");
-        let l = layout(true, true);
-        assert_eq!(l.button_rect(Button::Step(500)), l.steps[3]);
+        assert_eq!(Button::Step(-100).command(), Some(Command::Nudge(-100)));
+        assert_eq!(Button::Reset.command(), Some(Command::ResetManual));
+        assert_eq!(Button::More.command(), None);
+        assert_eq!(Button::Step(-100).label(), "−");
+        assert_eq!(Button::Step(500).label(), "+0.5");
     }
 }
