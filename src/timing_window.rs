@@ -37,11 +37,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW, PostMessageW, RegisterClassW, SW_RESTORE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WNDCLASSW,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
+    GetWindowLongPtrW, IDC_ARROW, IsIconic, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -51,6 +51,9 @@ use crate::timing_layout::{self as ui, Button, Content, Layout, Rect};
 
 const WM_APP_TIMING: u32 = WM_APP + 10;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const HOLD_TIMER: usize = 1;
+const HOLD_DELAY_MS: u32 = 400;
+const HOLD_EVERY_MS: u32 = 100;
 
 // One window at most, and the engine thread has to find it, hence statics.
 static VIEW: Mutex<Option<TimingView>> = Mutex::new(None);
@@ -200,6 +203,12 @@ struct WindowData {
     hover: Cell<Option<Button>>,
     pressed: Cell<Option<Button>>,
     tracking: Cell<bool>,
+    /// Where the pointer was last seen; capture keeps it coming from outside the window too.
+    pointer: Cell<(f32, f32)>,
+    /// The song the held button was pressed on.
+    pressed_song: Cell<u32>,
+    /// The held button has already repeated, so releasing it does nothing more.
+    repeated: Cell<bool>,
 }
 
 fn make_format(
@@ -263,6 +272,9 @@ impl WindowData {
                 hover: Cell::new(None),
                 pressed: Cell::new(None),
                 tracking: Cell::new(false),
+                pointer: Cell::new((0.0, 0.0)),
+                pressed_song: Cell::new(0),
+                repeated: Cell::new(false),
             })
         }
     }
@@ -696,6 +708,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = point_in_dips(hwnd, lparam);
             let (content, layout) = frame(data.open.get());
+            data.pointer.set((x, y));
             let over = layout.hit(x, y, &content);
             if over != data.hover.get() {
                 data.hover.set(over);
@@ -727,6 +740,14 @@ unsafe extern "system" fn wnd_proc(
             let (content, layout) = frame(data.open.get());
             let down = layout.hit(x, y, &content);
             data.pressed.set(down);
+            data.pointer.set((x, y));
+            data.pressed_song.set(content.song);
+            data.repeated.set(false);
+            if down.is_some_and(Button::repeats) {
+                unsafe {
+                    SetTimer(Some(hwnd), HOLD_TIMER, HOLD_DELAY_MS, None);
+                }
+            }
             if down.is_some() {
                 unsafe {
                     SetCapture(hwnd);
@@ -741,15 +762,43 @@ unsafe extern "system" fn wnd_proc(
             let up = layout.hit(x, y, &content);
             let down = data.pressed.take();
             unsafe {
+                let _ = KillTimer(Some(hwnd), HOLD_TIMER);
                 let _ = ReleaseCapture();
             }
-            if let (Some(button), true) = (up, up == down) {
+            if let (Some(button), true) = (up, up == down && !data.repeated.get()) {
                 data.click(hwnd, button, content.song);
             }
             redraw(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == HOLD_TIMER => {
+            let (content, layout) = frame(data.open.get());
+            let (x, y) = data.pointer.get();
+            let under = layout.hit(x, y, &content);
+            // pause while the pointer is off the button, stop if the song changed under it
+            let held = data
+                .pressed
+                .get()
+                .filter(|_| content.song == data.pressed_song.get());
+            if let Some(button) = held {
+                if under == Some(button) {
+                    data.click(hwnd, button, content.song);
+                    data.repeated.set(true);
+                }
+                unsafe {
+                    SetTimer(Some(hwnd), HOLD_TIMER, HOLD_EVERY_MS, None);
+                }
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), HOLD_TIMER);
+                }
+            }
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), HOLD_TIMER);
+            }
             if data.pressed.take().is_some() {
                 redraw(hwnd);
             }

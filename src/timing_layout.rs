@@ -57,6 +57,11 @@ impl Button {
         }
     }
 
+    /// Whether holding the button down keeps doing it.
+    pub fn repeats(self) -> bool {
+        matches!(self, Button::Step(_))
+    }
+
     pub fn label(self) -> String {
         match self {
             Button::Step(ms) if ms.abs() == SMALL_STEP => (if ms < 0 { "−" } else { "+" }).into(),
@@ -472,6 +477,15 @@ mod tests {
         paused.playing = false;
         assert_eq!(l.hit(x, y, &content(&paused)), None);
         assert_eq!(layout(false, None).buttons().len(), 4);
+    }
+
+    #[test]
+    fn only_the_step_buttons_repeat_while_held() {
+        assert!(Button::Step(-100).repeats());
+        assert!(Button::Step(500).repeats());
+        assert!(!Button::Reset.repeats());
+        assert!(!Button::More.repeats());
+        assert!(!Button::Line(1).repeats());
     }
 
     #[test]
