@@ -103,7 +103,11 @@ fn current_view() -> TimingView {
 /// What a frame needs, worked out from the latest view.
 fn frame(open: bool) -> (Content, Layout) {
     let content = ui::content(&current_view());
-    let layout = ui::layout(open, content.rows.iter().position(|r| r.current));
+    // the drawer has nothing to offer while the buttons are off, so it takes no room then
+    let layout = ui::layout(
+        open && content.enabled,
+        content.rows.iter().position(|r| r.current),
+    );
     (content, layout)
 }
 
@@ -199,6 +203,8 @@ struct WindowData {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     fonts: Fonts,
+    /// The client height last asked for.
+    height: Cell<f32>,
     /// The colour last given to the title bar.
     caption: Cell<u32>,
     /// Whether the drawer under the buttons is showing.
@@ -276,6 +282,7 @@ impl WindowData {
                 factory,
                 dwrite,
                 fonts,
+                height: Cell::new(0.0),
                 caption: Cell::new(0),
                 open: Cell::new(false),
                 hover: Cell::new(None),
@@ -704,8 +711,15 @@ impl WindowData {
             return;
         }
         self.open.set(!self.open.get());
-        let height = ui::layout(self.open.get(), None).height;
-        unsafe { fit_client_size(hwnd, style(), height) };
+        self.fit(hwnd);
+    }
+
+    /// Resizes the window when what it shows needs another height.
+    fn fit(&self, hwnd: HWND) {
+        let height = frame(self.open.get()).1.height;
+        if self.height.replace(height) != height {
+            unsafe { fit_client_size(hwnd, style(), height) };
+        }
     }
 }
 
@@ -765,6 +779,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_APP_TIMING => {
             data.tint_title_bar(hwnd);
+            data.fit(hwnd);
             redraw(hwnd);
             LRESULT(0)
         }
