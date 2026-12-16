@@ -183,7 +183,8 @@ struct Fonts {
     title: IDWriteTextFormat,
     small: IDWriteTextFormat,
     line: IDWriteTextFormat,
-    current: IDWriteTextFormat,
+    /// Largest first; a long sung line takes a smaller one.
+    current: [IDWriteTextFormat; 3],
     glyph: IDWriteTextFormat,
     step: IDWriteTextFormat,
     value: IDWriteTextFormat,
@@ -255,7 +256,11 @@ impl WindowData {
                 title: make_format(&dwrite, 13.0, semi, lead, no_wrap)?,
                 small: make_format(&dwrite, 12.0, normal, lead, no_wrap)?,
                 line: make_format(&dwrite, 16.0, semi, lead, no_wrap)?,
-                current: make_format(&dwrite, 21.0, semi, lead, wrap)?,
+                current: [
+                    make_format(&dwrite, 21.0, semi, lead, wrap)?,
+                    make_format(&dwrite, 18.0, semi, lead, wrap)?,
+                    make_format(&dwrite, 15.0, semi, lead, wrap)?,
+                ],
                 glyph: make_format(&dwrite, 18.0, normal, mid, no_wrap)?,
                 step: make_format(&dwrite, 12.0, normal, mid, no_wrap)?,
                 value: make_format(&dwrite, 14.0, semi, mid, no_wrap)?,
@@ -291,6 +296,31 @@ impl WindowData {
                 Err(_) => 0.0,
             }
         }
+    }
+
+    /// How tall `text` gets when wrapped to `width`.
+    fn text_height(&self, text: &str, fmt: &IDWriteTextFormat, width: f32) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, width, 1000.0) else {
+                return 0.0;
+            };
+            let mut metrics = Default::default();
+            match layout.GetMetrics(&mut metrics) {
+                Ok(()) => metrics.height,
+                Err(_) => 0.0,
+            }
+        }
+    }
+
+    /// The format for the sung line in `rect`.
+    fn current_format(&self, text: &str, rect: Rect) -> &IDWriteTextFormat {
+        let width = rect.r - rect.l;
+        let [large, medium, small] = &self.fonts.current;
+        [large, medium]
+            .into_iter()
+            .find(|fmt| self.text_height(text, fmt, width) <= rect.h())
+            .unwrap_or(small)
     }
 
     fn paint(&self, hwnd: HWND, hdc: HDC) -> Result<()> {
@@ -356,7 +386,7 @@ impl WindowData {
             };
             pen.round(wide, 8.0, self.fill(button, white(0.0)));
             let (fmt, color) = match row.current {
-                true => (&f.current, INK),
+                true => (self.current_format(&row.text, rect), INK),
                 false => (&f.line, FAINT),
             };
             pen.text(&row.text, fmt, rect, color);
@@ -830,5 +860,28 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_sung_line_fits_its_row() {
+        let data = WindowData::new(std::sync::mpsc::channel().0).expect("DirectWrite");
+        let rect = ui::layout(false, Some(2)).rows[2];
+        let width = rect.r - rect.l;
+        let fits = |text: &str| {
+            let fmt = data.current_format(text, rect);
+            data.text_height(text, fmt, width) <= rect.h()
+        };
+        assert!(fits("Trong con tim không nghĩ suy"));
+        assert!(fits(
+            "Cảm giác đắm say cứ thế đong đầy trong nơi trái tim này (trái tim)"
+        ));
+        assert!(fits(
+            "Và rồi một ngày em quay lưng bước đi để lại trong anh bao nhiêu là nỗi nhớ không tên"
+        ));
     }
 }
