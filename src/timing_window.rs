@@ -96,6 +96,7 @@ fn current_view() -> TimingView {
             song: 0,
             playing: false,
             art: None,
+            listen_failed: false,
         })
 }
 
@@ -404,12 +405,14 @@ impl WindowData {
             pen.round(pill, pill.h() / 2.0, FILL);
             pen.text(&c.words, &f.value, l.value, INK);
             for (rect, button) in l.buttons() {
-                if button == Button::Field {
+                // the field draws itself, and listening is a browser thing
+                if button == Button::Field || (button == Button::ListenAgain && !c.can_listen) {
                     continue;
                 }
                 let (rest, fmt) = match button {
                     Button::Step(ms) if ms.abs() == 500 => (FILL, &f.step),
                     Button::Step(_) => (white(0.0), &f.glyph),
+                    Button::ListenAgain => (FILL, &f.step),
                     _ => (white(0.0), &f.centered),
                 };
                 pen.round(rect, rect.h() / 2.0, self.fill(button, rest));

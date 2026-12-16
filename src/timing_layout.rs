@@ -47,6 +47,7 @@ pub enum Button {
     Line(usize),
     /// Where a value can be typed.
     Field,
+    ListenAgain,
 }
 
 impl Button {
@@ -56,6 +57,7 @@ impl Button {
             Button::Step(ms) => Some(Command::Nudge(ms)),
             Button::Reset => Some(Command::ResetManual),
             Button::Line(line) => Some(Command::SyncLine { song, line }),
+            Button::ListenAgain => Some(Command::ListenAgain),
             Button::More | Button::Field => None,
         }
     }
@@ -76,6 +78,7 @@ impl Button {
             Button::Reset => "Reset".into(),
             Button::More => "•••".into(),
             Button::Line(_) | Button::Field => String::new(),
+            Button::ListenAgain => "Listen again".into(),
         }
     }
 }
@@ -104,6 +107,7 @@ pub struct Layout {
 pub struct Drawer {
     pub rule: Rect,
     pub auto: Rect,
+    pub listen: Rect,
     pub total: Rect,
     pub big: Rect,
     pub big_minus: Rect,
@@ -139,9 +143,11 @@ pub fn layout(open: bool, current_row: Option<usize>) -> Layout {
         let big = row(2.0);
         let chip = |r: f32| Rect::new(r - 52.0, big.t + 3.0, r, big.b - 3.0);
         let typed = row(3.0);
+        let auto = row(0.0);
         Drawer {
             rule,
-            auto: row(0.0),
+            auto,
+            listen: Rect::new(right - 92.0, auto.t + 3.0, right, auto.b - 3.0),
             total: row(1.0),
             big,
             big_minus: chip(right - 58.0),
@@ -182,6 +188,7 @@ impl Layout {
             .map(|(rect, row)| (rect, Button::Line(row.index)));
         self.buttons()
             .into_iter()
+            .filter(|(_, button)| c.can_listen || *button != Button::ListenAgain)
             .chain(lines)
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, button)| button)
@@ -199,6 +206,7 @@ impl Layout {
             all.push((d.big_minus, Button::Step(-BIG_STEP)));
             all.push((d.big_plus, Button::Step(BIG_STEP)));
             all.push((d.field, Button::Field));
+            all.push((d.listen, Button::ListenAgain));
         }
         all
     }
@@ -291,6 +299,7 @@ pub struct Content {
     /// The auto row: a plain part and a highlighted value. `None` hides the row.
     pub auto: Option<(String, String)>,
     pub total: Option<String>,
+    pub can_listen: bool,
     pub note: Option<String>,
 }
 
@@ -327,6 +336,7 @@ pub fn content(view: &TimingView) -> Content {
         value: format!("{:.1}", view.manual_ms as f64 / 1000.0),
         auto: None,
         total: None,
+        can_listen: false,
         note: None,
     };
     match view.state {
@@ -344,9 +354,14 @@ pub fn content(view: &TimingView) -> Content {
             c.enabled = true;
             c.words = words(view.manual_ms);
             if view.browser {
+                c.can_listen = true;
+                let (plain, missing) = match view.listen_failed {
+                    true => ("Not heard, still ", "Could not hear it"),
+                    false => ("Auto-aligned ", "Not aligned yet"),
+                };
                 c.auto = Some(match view.auto_ms {
-                    Some(auto) => ("Auto-aligned ".into(), words(auto)),
-                    None => ("Not aligned yet".into(), String::new()),
+                    Some(auto) => (plain.into(), words(auto)),
+                    None => (missing.into(), String::new()),
                 });
             }
             c.total = Some(words(view.total_ms));
@@ -374,6 +389,7 @@ mod tests {
             song: 7,
             playing: true,
             art: None,
+            listen_failed: false,
         }
     }
 
@@ -476,6 +492,19 @@ mod tests {
         v.auto_ms = None;
         let c = content(&v);
         assert_eq!(c.auto, Some(("Not aligned yet".into(), String::new())));
+    }
+
+    #[test]
+    fn only_a_browser_can_listen_again_and_a_failure_is_said() {
+        let mut v = view(TimingState::Ready, "Chrome", true);
+        let l = layout(true, Some(2));
+        let (x, y) = middle(l.drawer.as_ref().expect("open").listen);
+        assert_eq!(l.hit(x, y, &content(&v)), Some(Button::ListenAgain));
+        let spotify = content(&view(TimingState::Ready, "Spotify.exe", false));
+        assert_eq!(l.hit(x, y, &spotify), None);
+        v.listen_failed = true;
+        let auto = content(&v).auto.expect("a browser row");
+        assert_eq!(auto, ("Not heard, still ".into(), "5.1 s later".into()));
     }
 
     #[test]

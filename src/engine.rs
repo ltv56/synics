@@ -74,6 +74,8 @@ pub struct TimingView {
     pub lines: Arc<[String]>,
     /// Which of `lines` is being sung; none before the first.
     pub current: Option<usize>,
+    /// The last round of listening gave nothing.
+    pub listen_failed: bool,
     /// The song's picture, once the player has published it.
     pub art: Option<Arc<Art>>,
 }
@@ -89,6 +91,8 @@ pub enum Command {
     SetManual(i64),
     /// The user hears this lyric line start now. `song` is the view's, so a late click is dropped.
     SyncLine { song: u32, line: usize },
+    /// Measure the shift from the sound again. The old one stays until a new one is found.
+    ListenAgain,
 }
 
 /// The parts of the lyric shift for one song. Positive values show lyrics earlier.
@@ -122,8 +126,8 @@ impl Timing {
             Command::Nudge(by) => self.nudge(by),
             Command::ResetManual => self.set_manual(0),
             Command::SetManual(ms) => self.set_manual(ms),
-            // needs the lyrics and the clock, so the loop turns it into a SetManual
-            Command::SyncLine { .. } => {}
+            // these need the lyrics, the clock or the listener, so the loop handles them
+            Command::SyncLine { .. } | Command::ListenAgain => {}
         }
     }
 }
@@ -340,6 +344,7 @@ struct Shown<'a> {
     lines: &'a Arc<[String]>,
     current: Option<usize>,
     art: Option<Arc<Art>>,
+    listen_failed: bool,
 }
 
 /// Reads the song's picture, then once more in case the first one was stale.
@@ -354,6 +359,21 @@ fn fetch_art(tx: &mpsc::Sender<(u32, Art)>, song: u32, app: &str, title: &str) {
             let _ = tx.send((song, art));
         }
     }
+}
+
+/// A fresh round of listening, asked for by hand. `None` if this song cannot be listened to
+/// or a round is already going.
+fn listen_again(running: bool, app: &str, track_name: Option<&str>) -> Option<Align> {
+    if running {
+        return None;
+    }
+    Some(Align {
+        exe: capture::browser_exe(app)?,
+        track_name: track_name?.to_string(),
+        attempts: 0,
+        next_try: Instant::now(),
+        busy: false,
+    })
 }
 
 fn timing_view(
@@ -385,6 +405,7 @@ fn timing_view(
         lines: shown.lines.clone(),
         current: shown.current,
         art: shown.art,
+        listen_failed: shown.listen_failed,
     }
 }
 
@@ -458,6 +479,9 @@ where
     // a saved measurement for this song means no listening
     let mut may_align = false;
     let mut align: Option<Align> = None;
+    // the name the lyrics are filed under, to check what Shazam hears against
+    let mut lyrics_name: Option<String> = None;
+    let mut listen_failed = false;
     // the lookup for this song ended with nothing
     let mut no_lyrics = false;
     let mut last_display = DisplayState::Hidden;
@@ -482,6 +506,8 @@ where
                                 text = Arc::default();
                                 art = None;
                                 align = None;
+                                lyrics_name = None;
+                                listen_failed = false;
                                 on_event(Event::LyricsStatus("no active media".into()));
                             }
                         }
@@ -509,6 +535,8 @@ where
                                 text = Arc::default();
                                 no_lyrics = false;
                                 align = None;
+                                lyrics_name = None;
+                                listen_failed = false;
                                 // read on each new track, so a hand edit needs no restart
                                 let offsets = Offsets::load();
                                 let measured = AutoOffsets::load().get(
@@ -580,6 +608,7 @@ where
                     )));
                     text = sung_text(&found.lines);
                     lyrics = Some(found.lines);
+                    lyrics_name = Some(found.track_name.clone());
                     if may_align && let Some(exe) = capture::browser_exe(&key.app) {
                         align = Some(Align {
                             exe,
@@ -624,6 +653,7 @@ where
             };
             if a.attempts >= ALIGN_ATTEMPTS {
                 on_event(Event::LyricsStatus(format!("not aligned: {failure}")));
+                listen_failed = true;
                 align = None;
             } else {
                 on_event(Event::LyricsStatus(format!(
@@ -666,6 +696,15 @@ where
                         _ => continue,
                     }
                 }
+                Command::ListenAgain => {
+                    let app = current_key.as_ref().map_or("", |k| k.app.as_str());
+                    if let Some(round) = listen_again(align.is_some(), app, lyrics_name.as_deref())
+                    {
+                        align = Some(round);
+                        listen_failed = false;
+                    }
+                    continue;
+                }
                 other => other,
             };
             let before = timing.manual_ms;
@@ -706,6 +745,7 @@ where
                 lines: &text,
                 current,
                 art: art.clone(),
+                listen_failed,
             },
         );
         if last_view.as_ref() != Some(&view) {
@@ -737,6 +777,7 @@ mod tests {
             lines,
             current: None,
             art: None,
+            listen_failed: false,
         }
     }
 
@@ -880,6 +921,19 @@ mod tests {
         let far = manual_for_line(Duration::from_secs(600), pos, &t);
         t.apply(Command::SetManual(far));
         assert_eq!(t.manual_ms, MAX_MANUAL_MS);
+    }
+
+    #[test]
+    fn listening_again_needs_a_browser_with_lyrics_and_no_round_going() {
+        let round = listen_again(false, "Chrome", Some("Chờ chút")).expect("a round");
+        assert_eq!(
+            (round.exe, round.attempts, round.busy),
+            ("chrome.exe", 0, false)
+        );
+        assert_eq!(round.track_name, "Chờ chút");
+        assert!(listen_again(true, "Chrome", Some("x")).is_none());
+        assert!(listen_again(false, "Spotify.exe", Some("x")).is_none());
+        assert!(listen_again(false, "Chrome", None).is_none());
     }
 
     fn secs(n: u64) -> Duration {

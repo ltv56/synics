@@ -70,19 +70,21 @@ Check:
 
 ## Timing window ("Settings…" in the tray menu)
 
-Drawn like the mock (https://claude.ai/artifact/Ps8VDxrFW3fmDGMqsT8kPh): cards, a big number, four step buttons, Reset.
-Slider, typed number, "Sync to a line" and "Listen again" are not there yet.
+Drawn like design A of https://claude.ai/artifact/8mfg2Dku9yHmzsbChBsGse: the lyrics first, on the song's picture,
+dimmed. Always dark.
 
-1. Play a Spotify song, tray icon → right-click → "Settings…": the window shows the song, a "Spotify" chip, the
-   line on the bar and the next one, `0.0 s`, "On time", the buttons −0.5 −0.1 +0.1 +0.5 and Reset. No "Auto-aligned" row and no Total.
-2. Click +0.5 twice: the number becomes `+1.0 s`, "1.0 s earlier", and the lyrics on the bar come earlier at once.
-   Ctrl+Alt+→ does the same while the window is open. `offsets.json` gets the song entry about half a second later.
-3. Reset: back to `0.0 s`, "On time", the entry is gone from `offsets.json`.
-4. Hover a button: it turns blue-ish; hold the mouse down, move off the button and release: nothing happens.
-5. "Settings…" again: the same window comes to the front, no second window. Close it and reopen: works.
-6. Browser video: a chip with the browser name, an "Auto-aligned … later/earlier" row (green value; `Not aligned yet`
-   if listening failed), and `Total` next to Reset. While it listens: "Listening to Chrome…", buttons dimmed, a note instead of Reset.
-7. Change track or stop the player: the window follows (`Looking for lyrics…`, `Timing needs lyrics.`, `Nothing is playing`);
-   the buttons are dimmed and do nothing.
-8. Windows Settings → Personalization → Colors → app mode Light/Dark: the window and its title bar switch without a restart.
-9. Move the window to a monitor with another scale (not tested before): text stays sharp and the buttons still hit.
+1. Play a song with lyrics in a browser, tray icon → right-click → "Settings…": title, "artist · Browser", the song's
+   thumbnail, five lyric lines with the sung one large, then − / "On time" / +, Reset and •••.
+2. Click a line the moment you hear it start: it becomes the sung one and the pill says how much earlier or later.
+   While the song is paused the lines do nothing.
+3. − / + move 0.1 s. Hold one: after a short pause it keeps going; slide off the button and it stops.
+4. ••• opens the drawer: "Auto-aligned …" with "Listen again", "Total", −0.5 / +0.5, a field, and the hotkey hint.
+   Spotify has no "Auto-aligned" row and no "Listen again".
+5. Click the field, type `1.5`, Enter: "1.5 s earlier". Esc, or clicking elsewhere, drops what was typed.
+6. "Listen again": the window shrinks and says "Listening to …"; the old measurement stays until a new one is found.
+   If nothing is heard the row reads "Not heard, still …".
+7. Reset: "On time", and the song's entry leaves `offsets.json`.
+8. A long sung line gets smaller type instead of being cut.
+9. Change track or stop the player: `Looking for lyrics…`, `Timing needs lyrics.`, `Nothing is playing`.
+10. "Settings…" again: the same window comes to the front. Close it and reopen: works.
+11. Move the window to a monitor with another scale (not tested before): text stays sharp and the buttons still hit.
