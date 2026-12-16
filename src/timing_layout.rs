@@ -36,6 +36,7 @@ const LINES_TOP: f32 = 68.0;
 const LINES_H: f32 = (ROWS - 1) as f32 * ROW_H + CURRENT_H;
 const SMALL_STEP: i64 = 100;
 const BIG_STEP: i64 = 500;
+const MAX_TYPED: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -44,6 +45,8 @@ pub enum Button {
     More,
     /// A lyric line, by its place in the song.
     Line(usize),
+    /// Where a value can be typed.
+    Field,
 }
 
 impl Button {
@@ -53,7 +56,7 @@ impl Button {
             Button::Step(ms) => Some(Command::Nudge(ms)),
             Button::Reset => Some(Command::ResetManual),
             Button::Line(line) => Some(Command::SyncLine { song, line }),
-            Button::More => None,
+            Button::More | Button::Field => None,
         }
     }
 
@@ -72,7 +75,7 @@ impl Button {
             ),
             Button::Reset => "Reset".into(),
             Button::More => "•••".into(),
-            Button::Line(_) => String::new(),
+            Button::Line(_) | Button::Field => String::new(),
         }
     }
 }
@@ -105,6 +108,8 @@ pub struct Drawer {
     pub big: Rect,
     pub big_minus: Rect,
     pub big_plus: Rect,
+    pub typed: Rect,
+    pub field: Rect,
     pub hint: Rect,
 }
 
@@ -133,6 +138,7 @@ pub fn layout(open: bool, current_row: Option<usize>) -> Layout {
         };
         let big = row(2.0);
         let chip = |r: f32| Rect::new(r - 52.0, big.t + 3.0, r, big.b - 3.0);
+        let typed = row(3.0);
         Drawer {
             rule,
             auto: row(0.0),
@@ -140,7 +146,9 @@ pub fn layout(open: bool, current_row: Option<usize>) -> Layout {
             big,
             big_minus: chip(right - 58.0),
             big_plus: chip(right),
-            hint: Rect::new(SIDE, big.b + 6.0, right, big.b + 24.0),
+            typed,
+            field: Rect::new(right - 78.0, typed.t + 3.0, right, typed.b - 3.0),
+            hint: Rect::new(SIDE, typed.b + 6.0, right, typed.b + 24.0),
         }
     });
     let height = drawer.as_ref().map_or(foot.b + 18.0, |d| d.hint.b + 14.0);
@@ -190,9 +198,32 @@ impl Layout {
         if let Some(d) = &self.drawer {
             all.push((d.big_minus, Button::Step(-BIG_STEP)));
             all.push((d.big_plus, Button::Step(BIG_STEP)));
+            all.push((d.field, Button::Field));
         }
         all
     }
+}
+
+/// Adds a typed character to the value being entered; `\u{8}` rubs one out.
+pub fn type_key(text: &mut String, key: char) {
+    match key {
+        '\u{8}' => {
+            text.pop();
+        }
+        _ if text.len() >= MAX_TYPED => {}
+        '0'..='9' => text.push(key),
+        '.' | ',' if !text.contains('.') => text.push('.'),
+        '-' if text.is_empty() => text.push(key),
+        _ => {}
+    }
+}
+
+/// The typed seconds as a shift in ms.
+pub fn parse_seconds(text: &str) -> Option<i64> {
+    let seconds: f64 = text.parse().ok()?;
+    seconds
+        .is_finite()
+        .then(|| (seconds * 1000.0).round() as i64)
 }
 
 /// "On time", "0.3 s earlier", "5.1 s later".
@@ -255,6 +286,8 @@ pub struct Content {
     pub song: u32,
     /// The hand shift, in words.
     pub words: String,
+    /// The hand shift in seconds, as the typing field shows it.
+    pub value: String,
     /// The auto row: a plain part and a highlighted value. `None` hides the row.
     pub auto: Option<(String, String)>,
     pub total: Option<String>,
@@ -291,6 +324,7 @@ pub fn content(view: &TimingView) -> Content {
         playing: view.playing,
         song: view.song,
         words: String::new(),
+        value: format!("{:.1}", view.manual_ms as f64 / 1000.0),
         auto: None,
         total: None,
         note: None,
@@ -381,6 +415,30 @@ mod tests {
         for (id, name) in cases {
             assert_eq!(app_label(id), name, "{id}");
         }
+    }
+
+    #[test]
+    fn typing_keeps_only_what_a_number_needs() {
+        let typed = |keys: &str| {
+            let mut text = String::new();
+            keys.chars().for_each(|k| type_key(&mut text, k));
+            text
+        };
+        assert_eq!(typed("-1,5"), "-1.5");
+        assert_eq!(typed("1a.2.3-"), "1.23");
+        assert_eq!(typed("12\u{8}"), "1");
+        assert_eq!(typed("\u{8}"), "");
+        assert_eq!(typed("123456789"), "123456");
+    }
+
+    #[test]
+    fn typed_seconds_become_milliseconds() {
+        assert_eq!(parse_seconds("0.3"), Some(300));
+        assert_eq!(parse_seconds("-1.55"), Some(-1_550));
+        assert_eq!(parse_seconds("2"), Some(2_000));
+        assert_eq!(parse_seconds(""), None);
+        assert_eq!(parse_seconds("-"), None);
+        assert_eq!(parse_seconds("."), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
@@ -39,9 +39,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, IDC_ARROW, IsIconic, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
     SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED, WS_SYSMENU,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_OVERLAPPED,
+    WS_SYSMENU,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -210,6 +211,8 @@ struct WindowData {
     pressed_song: Cell<u32>,
     /// The held button has already repeated, so releasing it does nothing more.
     repeated: Cell<bool>,
+    /// The value being typed and the song it is for.
+    typing: RefCell<Option<(u32, String)>>,
 }
 
 fn make_format(
@@ -280,6 +283,7 @@ impl WindowData {
                 pointer: Cell::new((0.0, 0.0)),
                 pressed_song: Cell::new(0),
                 repeated: Cell::new(false),
+                typing: RefCell::new(None),
             })
         }
     }
@@ -400,6 +404,9 @@ impl WindowData {
             pen.round(pill, pill.h() / 2.0, FILL);
             pen.text(&c.words, &f.value, l.value, INK);
             for (rect, button) in l.buttons() {
+                if button == Button::Field {
+                    continue;
+                }
                 let (rest, fmt) = match button {
                     Button::Step(ms) if ms.abs() == 500 => (FILL, &f.step),
                     Button::Step(_) => (white(0.0), &f.glyph),
@@ -424,6 +431,14 @@ impl WindowData {
             self.labelled(pen, d.total, "Total ", total);
         }
         pen.text("Big step", &f.small, d.big, MUTE);
+        pen.text("Type a value (s, + = earlier)", &f.small, d.typed, MUTE);
+        let typing = self.typing.borrow();
+        let (value, rest) = match typing.as_ref() {
+            Some((_, text)) => (format!("{text}|"), HOVER),
+            None => (c.value.clone(), FILL),
+        };
+        pen.round(d.field, 8.0, self.fill(Button::Field, rest));
+        pen.text(&value, &f.value, d.field, INK);
         let hint = "Click a line as it starts · Ctrl+Alt+← / → 0.5 s";
         pen.text(hint, &f.small, d.hint, FAINT);
     }
@@ -653,7 +668,34 @@ impl WindowData {
         }
     }
 
+    /// A key pressed while the field has the typing.
+    fn key(&self, key: char, content: &Content) {
+        let mut typing = self.typing.borrow_mut();
+        let Some((song, text)) = typing.as_mut() else {
+            return;
+        };
+        match key {
+            '\r' => {
+                // the song may have changed while typing
+                if content.enabled
+                    && content.song == *song
+                    && let Some(ms) = ui::parse_seconds(text)
+                {
+                    let _ = self.commands.send(Command::SetManual(ms));
+                }
+                *typing = None;
+            }
+            '\u{1b}' => *typing = None,
+            _ => ui::type_key(text, key),
+        }
+    }
+
     fn click(&self, hwnd: HWND, button: Button, song: u32) {
+        let typing = (button == Button::Field).then(|| (song, String::new()));
+        *self.typing.borrow_mut() = typing;
+        if button == Button::Field {
+            return;
+        }
         if let Some(command) = button.command(song) {
             let _ = self.commands.send(command);
             return;
@@ -799,6 +841,20 @@ unsafe extern "system" fn wnd_proc(
                 data.click(hwnd, button, content.song);
             }
             redraw(hwnd);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(key) = char::from_u32(wparam.0 as u32) {
+                let (content, _) = frame(data.open.get());
+                data.key(key, &content);
+                redraw(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            if data.typing.take().is_some() {
+                redraw(hwnd);
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == HOLD_TIMER => {
