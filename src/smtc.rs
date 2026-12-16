@@ -1,11 +1,21 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
+    ExifOrientationMode,
+};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Storage::Streams::IRandomAccessStreamWithContentType;
 use windows::core::Result;
+
+use crate::art::{self, Art};
+
+// the picture is shown small or blurred, so more pixels would be thrown away
+const MAX_ART_SIDE: u32 = 192;
 
 // 100 ns ticks from 1601 (Windows) to 1970 (Unix)
 const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
@@ -47,6 +57,45 @@ pub fn read(manager: &Manager) -> Result<(Vec<Track>, Option<usize>)> {
             tracks.iter().position(|t| t.app == id)
         });
     Ok((tracks, chosen))
+}
+
+/// The picture the player `app` publishes for the song `title`, if it still shows that song.
+pub fn art(manager: &Manager, app: &str, title: &str) -> Result<Option<Art>> {
+    for session in manager.GetSessions()? {
+        if session.SourceAppUserModelId()?.to_string_lossy() != app {
+            continue;
+        }
+        let media = session.TryGetMediaPropertiesAsync()?.join()?;
+        if media.Title()?.to_string_lossy() == title {
+            return decode(&media.Thumbnail()?.OpenReadAsync()?.join()?);
+        }
+    }
+    Ok(None)
+}
+
+fn decode(stream: &IRandomAccessStreamWithContentType) -> Result<Option<Art>> {
+    let decoder = BitmapDecoder::CreateAsync(stream)?.join()?;
+    let size = art::fit(decoder.PixelWidth()?, decoder.PixelHeight()?, MAX_ART_SIDE);
+    let Some((width, height)) = size else {
+        return Ok(None);
+    };
+    let scale = BitmapTransform::new()?;
+    scale.SetScaledWidth(width)?;
+    scale.SetScaledHeight(height)?;
+    let data = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Premultiplied,
+            &scale,
+            ExifOrientationMode::IgnoreExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )?
+        .join()?;
+    Ok(Some(Art {
+        width,
+        height,
+        pixels: data.DetachPixelData()?.to_vec(),
+    }))
 }
 
 fn track(s: &Session) -> Result<Track> {

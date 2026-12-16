@@ -5,15 +5,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DCRenderTarget,
-    ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -43,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Result, w};
 
+use crate::art::Art;
 use crate::engine::{Command, TimingState, TimingView};
 use crate::timing_layout::{self as ui, Button, Content, Layout, Rect};
 
@@ -88,6 +91,7 @@ fn current_view() -> TimingView {
             current: None,
             song: 0,
             playing: false,
+            art: None,
         })
 }
 
@@ -123,6 +127,19 @@ const fn white(a: f32) -> Rgba {
 }
 
 const BG: Rgba = Rgba(0x1b, 0x1b, 0x1d, 1.0);
+// dark enough that white text reads over the brightest picture
+const SCRIM: Rgba = Rgba(0, 0, 0, 0.70);
+const PATCHES: u32 = 6;
+
+/// The title bar colour: the picture seen through the scrim.
+fn caption_for(art: Option<&Art>) -> Rgba {
+    let Some(art) = art else {
+        return BG;
+    };
+    let (r, g, b) = art.average();
+    let dim = |v: u8| (f32::from(v) * (1.0 - SCRIM.3)) as u8;
+    Rgba(dim(r), dim(g), dim(b), 1.0)
+}
 const INK: Rgba = white(1.0);
 const MUTE: Rgba = white(0.66);
 const FAINT: Rgba = white(0.40);
@@ -176,6 +193,8 @@ struct WindowData {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     fonts: Fonts,
+    /// The colour last given to the title bar.
+    caption: Cell<u32>,
     /// Whether the drawer under the buttons is showing.
     open: Cell<bool>,
     hover: Cell<Option<Button>>,
@@ -239,6 +258,7 @@ impl WindowData {
                 factory,
                 dwrite,
                 fonts,
+                caption: Cell::new(0),
                 open: Cell::new(false),
                 hover: Cell::new(None),
                 pressed: Cell::new(None),
@@ -262,6 +282,7 @@ impl WindowData {
     }
 
     fn paint(&self, hwnd: HWND, hdc: HDC) -> Result<()> {
+        let art = current_view().art;
         let (content, layout) = frame(self.open.get());
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
 
@@ -288,7 +309,21 @@ impl WindowData {
                 target: &target,
                 brush: &brush,
             };
+            let picture = art.as_deref().and_then(|a| pen.bitmap(a));
+            if let (Some(art), Some(_)) = (art.as_deref(), &picture) {
+                let window = Rect {
+                    l: 0.0,
+                    t: 0.0,
+                    r: ui::WIDTH,
+                    b: layout.height,
+                };
+                pen.blurred(art, window);
+                pen.round(window, 0.0, SCRIM);
+            }
             self.draw(&pen, &content, &layout);
+            if let (Some(art), Some(picture)) = (art.as_deref(), &picture) {
+                pen.picture(picture, art, layout.art, 6.0);
+            }
             target.EndDraw(None, None)
         }
     }
@@ -390,6 +425,82 @@ fn rect_f(r: Rect) -> D2D_RECT_F {
 }
 
 impl Pen<'_> {
+    fn bitmap(&self, art: &Art) -> Option<ID2D1Bitmap> {
+        if art.pixels.len() != (art.width * art.height * 4) as usize {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: art.width,
+            height: art.height,
+        };
+        let data = art.pixels.as_ptr() as *const c_void;
+        // the length was checked above, so Direct2D reads inside the buffer
+        unsafe {
+            self.target
+                .CreateBitmap(size, Some(data), art.width * 4, &props)
+                .ok()
+        }
+    }
+
+    /// A few colour patches stretched over `over`, which smooths them into a blur.
+    fn blurred(&self, art: &Art, over: Rect) {
+        let patches = art.patches(PATCHES);
+        let Some(bitmap) = self.bitmap(&patches) else {
+            return;
+        };
+        // from the middle of the outer patches, so their edges do not fade out
+        let inner = Rect {
+            l: 0.5,
+            t: 0.5,
+            r: PATCHES as f32 - 0.5,
+            b: PATCHES as f32 - 0.5,
+        };
+        unsafe {
+            self.target.DrawBitmap(
+                &bitmap,
+                Some(&rect_f(over)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&rect_f(inner)),
+            );
+        }
+    }
+
+    /// The picture cropped to fill `r`, with round corners.
+    fn picture(&self, bitmap: &ID2D1Bitmap, art: &Art, r: Rect, radius: f32) {
+        let (left, top, right, _) = art.cover(r.r - r.l, r.h());
+        let scale = (r.r - r.l) / (right - left).max(1.0);
+        unsafe {
+            let Ok(brush) = self.target.CreateBitmapBrush(bitmap, None, None) else {
+                return;
+            };
+            brush.SetTransform(&Matrix3x2 {
+                m11: scale,
+                m12: 0.0,
+                m21: 0.0,
+                m22: scale,
+                m31: r.l - left * scale,
+                m32: r.t - top * scale,
+            });
+            self.target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(r),
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+            );
+        }
+    }
+
     fn round(&self, r: Rect, radius: f32, color: Rgba) {
         if color.3 <= 0.0 {
             return;
@@ -482,6 +593,7 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
         // the window owns the data, freed in WM_NCDESTROY
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
         style_title_bar(hwnd, BG);
+        (*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData)).tint_title_bar(hwnd);
         fit_client_size(hwnd, style, ui::layout(false, None).height);
         WINDOW.store(hwnd.0 as isize, Ordering::Release);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -491,6 +603,14 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
 }
 
 impl WindowData {
+    /// Keeps the title bar in the colour of the body.
+    fn tint_title_bar(&self, hwnd: HWND) {
+        let color = caption_for(current_view().art.as_deref());
+        if self.caption.replace(color.colorref().0) != color.colorref().0 {
+            style_title_bar(hwnd, color);
+        }
+    }
+
     fn click(&self, hwnd: HWND, button: Button, song: u32) {
         if let Some(command) = button.command(song) {
             let _ = self.commands.send(command);
@@ -557,6 +677,7 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_APP_TIMING => {
+            data.tint_title_bar(hwnd);
             redraw(hwnd);
             LRESULT(0)
         }

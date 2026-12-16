@@ -2,6 +2,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::art::Art;
 use crate::offset::{AutoOffsets, Offsets, lead_from};
 use crate::{capture, lrc, lrclib, shazam, smtc};
 
@@ -19,6 +20,8 @@ const ALIGN_CLIP: Duration = Duration::from_secs(8);
 const ALIGN_FIRST_DELAY: Duration = Duration::from_secs(2);
 const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(25);
 const ALIGN_ATTEMPTS: u8 = 2;
+// players publish the picture after the title, sometimes showing the last song's one first
+const ART_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(2500)];
 // a hand shift beyond this is a slip, not a correction
 const MAX_MANUAL_MS: i64 = 60_000;
 // keys held down or a slider dragged make many changes; write once they settle
@@ -71,6 +74,8 @@ pub struct TimingView {
     pub lines: Arc<[String]>,
     /// Which of `lines` is being sung; none before the first.
     pub current: Option<usize>,
+    /// The song's picture, once the player has published it.
+    pub art: Option<Arc<Art>>,
 }
 
 /// What the user asks of the engine while it runs.
@@ -334,6 +339,21 @@ struct Shown<'a> {
     playing: bool,
     lines: &'a Arc<[String]>,
     current: Option<usize>,
+    art: Option<Arc<Art>>,
+}
+
+/// Reads the song's picture, then once more in case the first one was stale.
+fn fetch_art(tx: &mpsc::Sender<(u32, Art)>, song: u32, app: &str, title: &str) {
+    let Ok(manager) = smtc::manager() else {
+        return;
+    };
+    for delay in ART_DELAYS {
+        sleep(delay);
+        // no picture is a normal answer; the window then stays plain
+        if let Ok(Some(art)) = smtc::art(&manager, app, title) {
+            let _ = tx.send((song, art));
+        }
+    }
 }
 
 fn timing_view(
@@ -364,6 +384,7 @@ fn timing_view(
         playing: shown.playing,
         lines: shown.lines.clone(),
         current: shown.current,
+        art: shown.art,
     }
 }
 
@@ -429,6 +450,8 @@ where
     let mut lyrics: Option<Vec<lrc::Line>> = None;
     let mut text: Arc<[String]> = Arc::default();
     let mut song = 0u32;
+    let mut art: Option<Arc<Art>> = None;
+    let (art_tx, art_rx) = mpsc::channel::<(u32, Art)>();
     let mut timing = Timing::default();
     // set when a hand change is waiting to be written, to the time of the last change
     let mut unsaved: Option<Instant> = None;
@@ -457,6 +480,7 @@ where
                                 clock = None;
                                 lyrics = None;
                                 text = Arc::default();
+                                art = None;
                                 align = None;
                                 on_event(Event::LyricsStatus("no active media".into()));
                             }
@@ -476,6 +500,10 @@ where
                                 });
                                 current_key = Some(key.clone());
                                 song = song.wrapping_add(1);
+                                art = None;
+                                let (art_tx, on) = (art_tx.clone(), song);
+                                let (app, title) = (track.app.clone(), track.title.clone());
+                                std::thread::spawn(move || fetch_art(&art_tx, on, &app, &title));
                                 clock = Some(Clock::new(track));
                                 lyrics = None;
                                 text = Arc::default();
@@ -531,6 +559,12 @@ where
                         }
                     }
                 }
+            }
+        }
+
+        while let Ok((on, found)) = art_rx.try_recv() {
+            if on == song && current_key.is_some() {
+                art = Some(Arc::new(found));
             }
         }
 
@@ -671,6 +705,7 @@ where
                 playing: clock.as_ref().is_some_and(|c| c.playing),
                 lines: &text,
                 current,
+                art: art.clone(),
             },
         );
         if last_view.as_ref() != Some(&view) {
@@ -701,6 +736,7 @@ mod tests {
             playing: false,
             lines,
             current: None,
+            art: None,
         }
     }
 

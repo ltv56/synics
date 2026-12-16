@@ -334,6 +334,7 @@ mod tests {
             current: Some(3),
             song: 7,
             playing: true,
+            art: None,
         }
     }
 

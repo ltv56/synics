@@ -1,3 +1,4 @@
+mod art;
 mod capture;
 mod config;
 mod engine;
