@@ -189,10 +189,25 @@ pub fn words(ms: i64) -> String {
 
 /// A short name for the player, from its app id: "Spotify.exe" -> "Spotify".
 pub fn app_label(app: &str) -> String {
-    let stem = app.strip_suffix(".exe").unwrap_or(app);
-    if stem.eq_ignore_ascii_case("msedge") {
-        return "Edge".into();
+    // app ids carry install hashes and package names, so match on the app's own word
+    const NAMES: [(&str, &str); 9] = [
+        ("chrome", "Chrome"),
+        ("edge", "Edge"),
+        ("vivaldi", "Vivaldi"),
+        ("brave", "Brave"),
+        ("opera", "Opera"),
+        ("firefox", "Firefox"),
+        ("spotify", "Spotify"),
+        ("zunemusic", "Media Player"),
+        ("vlc", "VLC"),
+    ];
+    let id = app.to_lowercase();
+    if let Some((_, name)) = NAMES.iter().find(|(key, _)| id.contains(key)) {
+        return (*name).into();
     }
+    // unknown ids may be a path to the exe
+    let file = app.rsplit('\\').next().unwrap_or(app);
+    let stem = file.strip_suffix(".exe").unwrap_or(file);
     let mut chars = stem.chars();
     match chars.next() {
         Some(c) => c.to_uppercase().chain(chars).collect(),
@@ -301,6 +316,25 @@ mod tests {
         assert_eq!(app_label("MSEdge"), "Edge");
         assert_eq!(app_label("firefox"), "Firefox");
         assert_eq!(app_label(""), "");
+    }
+
+    #[test]
+    fn long_app_ids_are_named_after_the_app() {
+        let cases = [
+            ("Vivaldi.5CZH33F33QDP272R473F2GKJ5A", "Vivaldi"),
+            ("Chrome.UserData.Profile1", "Chrome"),
+            ("Mozilla.Firefox_n80bbvh6b1yt2!App", "Firefox"),
+            ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"),
+            (
+                "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+                "Media Player",
+            ),
+            (r"{6D809377-6AF0}\VideoLAN\VLC\vlc.exe", "VLC"),
+            (r"{7C5A40EF-A0FB}\K-Lite\mpc-hc64.exe", "Mpc-hc64"),
+        ];
+        for (id, name) in cases {
+            assert_eq!(app_label(id), name, "{id}");
+        }
     }
 
     #[test]
