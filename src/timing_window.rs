@@ -86,6 +86,8 @@ fn current_view() -> TimingView {
             total_ms: 0,
             lines: Default::default(),
             current: None,
+            song: 0,
+            playing: false,
         })
 }
 
@@ -299,6 +301,13 @@ impl WindowData {
         pen.text(&c.subtitle, &f.small, l.subtitle, MUTE);
 
         for (row, rect) in c.rows.iter().zip(l.rows) {
+            let button = Button::Line(row.index);
+            let wide = Rect {
+                l: rect.l - 10.0,
+                r: rect.r + 10.0,
+                ..rect
+            };
+            pen.round(wide, 8.0, self.fill(button, white(0.0)));
             let (fmt, color) = match row.current {
                 true => (&f.current, INK),
                 false => (&f.line, FAINT),
@@ -338,7 +347,8 @@ impl WindowData {
             self.labelled(pen, d.total, "Total ", total);
         }
         pen.text("Big step", &f.small, d.big, MUTE);
-        pen.text("Ctrl+Alt+← / → nudges 0.5 s", &f.small, d.hint, FAINT);
+        let hint = "Click a line as it starts · Ctrl+Alt+← / → 0.5 s";
+        pen.text(hint, &f.small, d.hint, FAINT);
     }
 
     /// A muted name with its value in bright, on one row.
@@ -481,8 +491,8 @@ pub fn open(commands: Sender<Command>) -> Result<()> {
 }
 
 impl WindowData {
-    fn click(&self, hwnd: HWND, button: Button) {
-        if let Some(command) = button.command() {
+    fn click(&self, hwnd: HWND, button: Button, song: u32) {
+        if let Some(command) = button.command(song) {
             let _ = self.commands.send(command);
             return;
         }
@@ -565,7 +575,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let (x, y) = point_in_dips(hwnd, lparam);
             let (content, layout) = frame(data.open.get());
-            let over = layout.hit(x, y, content.enabled);
+            let over = layout.hit(x, y, &content);
             if over != data.hover.get() {
                 data.hover.set(over);
                 redraw(hwnd);
@@ -594,7 +604,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = point_in_dips(hwnd, lparam);
             let (content, layout) = frame(data.open.get());
-            let down = layout.hit(x, y, content.enabled);
+            let down = layout.hit(x, y, &content);
             data.pressed.set(down);
             if down.is_some() {
                 unsafe {
@@ -607,13 +617,13 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             let (x, y) = point_in_dips(hwnd, lparam);
             let (content, layout) = frame(data.open.get());
-            let up = layout.hit(x, y, content.enabled);
+            let up = layout.hit(x, y, &content);
             let down = data.pressed.take();
             unsafe {
                 let _ = ReleaseCapture();
             }
             if let (Some(button), true) = (up, up == down) {
-                data.click(hwnd, button);
+                data.click(hwnd, button, content.song);
             }
             redraw(hwnd);
             LRESULT(0)

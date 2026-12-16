@@ -42,14 +42,17 @@ pub enum Button {
     Step(i64),
     Reset,
     More,
+    /// A lyric line, by its place in the song.
+    Line(usize),
 }
 
 impl Button {
     /// `None` for buttons that only change the window.
-    pub fn command(self) -> Option<Command> {
+    pub fn command(self, song: u32) -> Option<Command> {
         match self {
             Button::Step(ms) => Some(Command::Nudge(ms)),
             Button::Reset => Some(Command::ResetManual),
+            Button::Line(line) => Some(Command::SyncLine { song, line }),
             Button::More => None,
         }
     }
@@ -64,6 +67,7 @@ impl Button {
             ),
             Button::Reset => "Reset".into(),
             Button::More => "•••".into(),
+            Button::Line(_) => String::new(),
         }
     }
 }
@@ -154,17 +158,23 @@ pub fn layout(open: bool, current_row: Option<usize>) -> Layout {
 
 impl Layout {
     /// The button under a point (DIPs). Nothing is hit while the buttons are off.
-    pub fn hit(&self, x: f32, y: f32, enabled: bool) -> Option<Button> {
-        if !enabled {
+    pub fn hit(&self, x: f32, y: f32, c: &Content) -> Option<Button> {
+        if !c.enabled {
             return None;
         }
+        // a line can only be heard while the song plays
+        let lines = self.rows.into_iter().zip(&c.rows);
+        let lines = lines
+            .filter(|_| c.playing)
+            .map(|(rect, row)| (rect, Button::Line(row.index)));
         self.buttons()
             .into_iter()
+            .chain(lines)
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, button)| button)
     }
 
-    /// Every button on screen with its place.
+    /// Every fixed button on screen with its place.
     pub fn buttons(&self) -> Vec<(Rect, Button)> {
         let mut all = vec![
             (self.minus, Button::Step(-SMALL_STEP)),
@@ -223,6 +233,8 @@ pub fn app_label(app: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
+    /// Place in the song's lines.
+    pub index: usize,
     pub text: String,
     pub current: bool,
 }
@@ -234,6 +246,8 @@ pub struct Content {
     pub subtitle: String,
     pub rows: Vec<Row>,
     pub enabled: bool,
+    pub playing: bool,
+    pub song: u32,
     /// The hand shift, in words.
     pub words: String,
     /// The auto row: a plain part and a highlighted value. `None` hides the row.
@@ -251,6 +265,7 @@ fn rows(lines: &[String], current: Option<usize>) -> Vec<Row> {
     let shown = lines.iter().enumerate().skip(start).take(ROWS);
     shown
         .map(|(i, text)| Row {
+            index: i,
             text: text.clone(),
             current: current == Some(i),
         })
@@ -268,6 +283,8 @@ pub fn content(view: &TimingView) -> Content {
         subtitle,
         rows: rows(&view.lines, view.current),
         enabled: false,
+        playing: view.playing,
+        song: view.song,
         words: String::new(),
         auto: None,
         total: None,
@@ -315,6 +332,8 @@ mod tests {
             total_ms: -4_800,
             lines: (0..8).map(|i| format!("line {i}")).collect(),
             current: Some(3),
+            song: 7,
+            playing: true,
         }
     }
 
@@ -436,21 +455,31 @@ mod tests {
     #[test]
     fn a_click_finds_the_button_under_it_only_while_enabled() {
         let l = layout(true, Some(2));
+        let on = content(&view(TimingState::Ready, "Chrome", true));
+        let off = content(&view(TimingState::Listening, "Chrome", true));
         for (rect, button) in l.buttons() {
             let (x, y) = middle(rect);
-            assert_eq!(l.hit(x, y, true), Some(button));
-            assert_eq!(l.hit(x, y, false), None);
+            assert_eq!(l.hit(x, y, &on), Some(button));
+            assert_eq!(l.hit(x, y, &off), None);
         }
         let (x, y) = middle(l.value);
-        assert_eq!(l.hit(x, y, true), None);
+        assert_eq!(l.hit(x, y, &on), None);
+        // the five rows show lines 1 to 5 of the song
+        let (x, y) = middle(l.rows[4]);
+        assert_eq!(l.hit(x, y, &on), Some(Button::Line(5)));
+        let mut paused = view(TimingState::Ready, "Chrome", true);
+        paused.playing = false;
+        assert_eq!(l.hit(x, y, &content(&paused)), None);
         assert_eq!(layout(false, None).buttons().len(), 4);
     }
 
     #[test]
     fn buttons_send_the_commands_they_say() {
-        assert_eq!(Button::Step(-100).command(), Some(Command::Nudge(-100)));
-        assert_eq!(Button::Reset.command(), Some(Command::ResetManual));
-        assert_eq!(Button::More.command(), None);
+        assert_eq!(Button::Step(-100).command(7), Some(Command::Nudge(-100)));
+        assert_eq!(Button::Reset.command(7), Some(Command::ResetManual));
+        assert_eq!(Button::More.command(7), None);
+        let line = Button::Line(4).command(7);
+        assert_eq!(line, Some(Command::SyncLine { song: 7, line: 4 }));
         assert_eq!(Button::Step(-100).label(), "−");
         assert_eq!(Button::Step(500).label(), "+0.5");
     }

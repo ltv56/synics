@@ -64,6 +64,9 @@ pub struct TimingView {
     pub auto_ms: Option<i64>,
     pub manual_ms: i64,
     pub total_ms: i64,
+    /// Counts tracks, so a click can say which song it was made on.
+    pub song: u32,
+    pub playing: bool,
     /// Every lyric line with words.
     pub lines: Arc<[String]>,
     /// Which of `lines` is being sung; none before the first.
@@ -77,6 +80,10 @@ pub enum Command {
     Nudge(i64),
     /// Drop the hand shift of this song; the measured shift stays.
     ResetManual,
+    /// Make the hand shift exactly this.
+    SetManual(i64),
+    /// The user hears this lyric line start now. `song` is the view's, so a late click is dropped.
+    SyncLine { song: u32, line: usize },
 }
 
 /// The parts of the lyric shift for one song. Positive values show lyrics earlier.
@@ -109,6 +116,9 @@ impl Timing {
         match command {
             Command::Nudge(by) => self.nudge(by),
             Command::ResetManual => self.set_manual(0),
+            Command::SetManual(ms) => self.set_manual(ms),
+            // needs the lyrics and the clock, so the loop turns it into a SetManual
+            Command::SyncLine { .. } => {}
         }
     }
 }
@@ -238,6 +248,16 @@ fn lyric_position(pos: Duration, shift_ms: i64) -> Duration {
     }
 }
 
+/// The hand shift that puts the line starting at `start` on screen while the player is at `pos`.
+fn manual_for_line(start: Duration, pos: Duration, timing: &Timing) -> i64 {
+    let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+    ms(start)
+        .saturating_sub(ms(pos))
+        .saturating_sub(LEAD_MS)
+        .saturating_sub(timing.global_ms)
+        .saturating_sub(timing.auto_ms.unwrap_or(0))
+}
+
 // "(feat. X)" is written differently by Shazam and by lyric sites
 fn without_tags(name: &str) -> &str {
     let head = name.split(['(', '[']).next().unwrap_or(name).trim();
@@ -308,14 +328,21 @@ fn sung_text(lines: &[lrc::Line]) -> Arc<[String]> {
     sung.map(|l| l.text.clone()).collect()
 }
 
+/// The part of the view that follows the player.
+struct Shown<'a> {
+    song: u32,
+    playing: bool,
+    lines: &'a Arc<[String]>,
+    current: Option<usize>,
+}
+
 fn timing_view(
     key: Option<&TrackKey>,
     lyrics: Option<&[lrc::Line]>,
     no_lyrics: bool,
     listening: bool,
     timing: &Timing,
-    lines: &Arc<[String]>,
-    current: Option<usize>,
+    shown: Shown,
 ) -> TimingView {
     let state = match key {
         None => TimingState::Nothing,
@@ -333,8 +360,10 @@ fn timing_view(
         auto_ms: timing.auto_ms,
         manual_ms: timing.manual_ms,
         total_ms: timing.total(),
-        lines: lines.clone(),
-        current,
+        song: shown.song,
+        playing: shown.playing,
+        lines: shown.lines.clone(),
+        current: shown.current,
     }
 }
 
@@ -399,6 +428,7 @@ where
     let mut clock: Option<Clock> = None;
     let mut lyrics: Option<Vec<lrc::Line>> = None;
     let mut text: Arc<[String]> = Arc::default();
+    let mut song = 0u32;
     let mut timing = Timing::default();
     // set when a hand change is waiting to be written, to the time of the last change
     let mut unsaved: Option<Instant> = None;
@@ -445,6 +475,7 @@ where
                                     artist: track.artist.clone(),
                                 });
                                 current_key = Some(key.clone());
+                                song = song.wrapping_add(1);
                                 clock = Some(Clock::new(track));
                                 lyrics = None;
                                 text = Arc::default();
@@ -589,6 +620,20 @@ where
             if current_key.is_none() {
                 continue;
             }
+            let command = match command {
+                Command::SyncLine { song: on, line } => {
+                    let start = lyrics
+                        .as_ref()
+                        .and_then(|lines| lines.iter().filter(|l| !l.text.is_empty()).nth(line));
+                    match (start, &clock) {
+                        (Some(start), Some(c)) if on == song && c.playing => {
+                            Command::SetManual(manual_for_line(start.time, c.now(), &timing))
+                        }
+                        _ => continue,
+                    }
+                }
+                other => other,
+            };
             let before = timing.manual_ms;
             timing.apply(command);
             if timing.manual_ms != before {
@@ -621,8 +666,12 @@ where
             no_lyrics,
             align.is_some(),
             &timing,
-            &text,
-            current,
+            Shown {
+                song,
+                playing: clock.as_ref().is_some_and(|c| c.playing),
+                lines: &text,
+                current,
+            },
         );
         if last_view.as_ref() != Some(&view) {
             last_view = Some(view.clone());
@@ -646,6 +695,15 @@ mod tests {
         }
     }
 
+    fn hidden(lines: &Arc<[String]>) -> Shown<'_> {
+        Shown {
+            song: 1,
+            playing: false,
+            lines,
+            current: None,
+        }
+    }
+
     fn some_lines() -> Vec<lrc::Line> {
         vec![lrc::Line {
             time: Duration::from_secs(1),
@@ -661,8 +719,7 @@ mod tests {
             false,
             false,
             &Timing::default(),
-            &Arc::default(),
-            None,
+            hidden(&Arc::default()),
         );
         assert_eq!(v.state, TimingState::Nothing);
         assert_eq!(v.title, "");
@@ -672,13 +729,13 @@ mod tests {
     fn view_waits_for_lyrics_then_says_none_found() {
         let key = song("Spotify.exe");
         let t = Timing::default();
-        let wait = timing_view(Some(&key), None, false, false, &t, &Arc::default(), None);
+        let wait = timing_view(Some(&key), None, false, false, &t, hidden(&Arc::default()));
         assert_eq!(wait.state, TimingState::Loading);
         assert_eq!(
             (wait.title.as_str(), wait.artist.as_str()),
             ("Chờ chút", "Ngọt")
         );
-        let none = timing_view(Some(&key), None, true, false, &t, &Arc::default(), None);
+        let none = timing_view(Some(&key), None, true, false, &t, hidden(&Arc::default()));
         assert_eq!(none.state, TimingState::NoLyrics);
     }
 
@@ -693,8 +750,7 @@ mod tests {
             false,
             false,
             &t,
-            &Arc::default(),
-            None,
+            hidden(&Arc::default()),
         );
         assert_eq!(ready.state, TimingState::Ready);
         assert!(ready.browser);
@@ -704,8 +760,7 @@ mod tests {
             false,
             true,
             &t,
-            &Arc::default(),
-            None,
+            hidden(&Arc::default()),
         );
         assert_eq!(listening.state, TimingState::Listening);
     }
@@ -715,7 +770,17 @@ mod tests {
         let key = song("Chrome");
         let text = sung_text(&some_lines());
         let t = Timing::default();
-        let v = timing_view(Some(&key), None, false, false, &t, &text, Some(0));
+        let v = timing_view(
+            Some(&key),
+            None,
+            false,
+            false,
+            &t,
+            Shown {
+                current: Some(0),
+                ..hidden(&text)
+            },
+        );
         assert_eq!((v.lines.len(), v.current), (1, Some(0)));
     }
 
@@ -733,8 +798,7 @@ mod tests {
             false,
             false,
             &t,
-            &Arc::default(),
-            None,
+            hidden(&Arc::default()),
         );
         assert!(!v.browser);
         let v = timing_view(
@@ -743,8 +807,7 @@ mod tests {
             false,
             false,
             &t,
-            &Arc::default(),
-            None,
+            hidden(&Arc::default()),
         );
         assert_eq!(
             (v.auto_ms, v.manual_ms, v.total_ms),
@@ -765,6 +828,22 @@ mod tests {
         assert_eq!(at(25), Some(0));
         assert_eq!(at(30), Some(1));
         assert_eq!(at(999), Some(1));
+    }
+
+    #[test]
+    fn syncing_to_a_line_puts_it_on_screen_now() {
+        let mut t = Timing {
+            global_ms: 200,
+            manual_ms: 900,
+            auto_ms: Some(-2_000),
+        };
+        let (start, pos) = (Duration::from_secs(41), Duration::from_secs(38));
+        t.apply(Command::SetManual(manual_for_line(start, pos, &t)));
+        assert_eq!(lyric_position(pos, t.total()), start);
+        // a line far from here is held to the limit, not wrapped
+        let far = manual_for_line(Duration::from_secs(600), pos, &t);
+        t.apply(Command::SetManual(far));
+        assert_eq!(t.manual_ms, MAX_MANUAL_MS);
     }
 
     fn secs(n: u64) -> Duration {
