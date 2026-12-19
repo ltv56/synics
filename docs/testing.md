@@ -88,3 +88,9 @@ dimmed. Always dark.
 9. Change track or stop the player: `Looking for lyrics…`, `Timing needs lyrics.`, `Nothing is playing`.
 10. "Settings…" again: the same window comes to the front. Close it and reopen: works.
 11. Move the window to a monitor with another scale (not tested before): text stays sharp and the buttons still hit.
+
+## Direct2D renderer
+
+1. Play a song with synced lyrics. Check that the bar follows the vocals, then switch songs and check that it updates.
+2. Drag the bar between displays with different scaling. Check that the text stays sharp and the lyrics keep updating.
+3. Open Settings from the tray. Hold + until the offset repeats, then release it. The offset should stop changing.
