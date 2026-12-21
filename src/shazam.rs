@@ -8,6 +8,7 @@ use crate::capture::SAMPLE_RATE;
 
 #[derive(Debug, PartialEq)]
 pub struct Found {
+    pub recording_id: Option<String>,
     pub title: String,
     pub artist: String,
     /// Seconds from the start of the song to the start of the clip.
@@ -411,6 +412,7 @@ struct Match {
 
 #[derive(Deserialize)]
 struct Track {
+    key: Option<String>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -426,6 +428,7 @@ pub fn parse_match(body: &str) -> Option<Found> {
         return None;
     }
     Some(Found {
+        recording_id: track.key.filter(|key| !key.is_empty()),
         title: track.title,
         artist: track.subtitle,
         offset: first.offset,
@@ -470,6 +473,7 @@ mod tests {
         assert_eq!(
             parse_match(body),
             Some(Found {
+                recording_id: Some("2".into()),
                 title: "Từng Ngày Yêu Em".into(),
                 artist: "buitruonglinh".into(),
                 offset: 17.89

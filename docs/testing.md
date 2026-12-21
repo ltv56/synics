@@ -54,17 +54,17 @@ Silence prints `no match`; no internet prints `Shazam lookup failed`.
 
 ## Automatic alignment of browser videos
 
-In `synics --console` or the bar, a browser video (Chrome, Edge, Firefox, Brave, Opera, Vivaldi) whose lyrics
-were found is listened to once: 2 s after the lyrics load it records 8 s of that browser, asks Shazam, and
-saves the result in `%APPDATA%\synics\auto-offsets.json` (same keys as `offsets.json`, `offset_ms` positive =
-lyrics earlier). A second try follows 25 s later if the first one fails. Spotify and other players are not listened to.
+In `synics --console` or the bar, the first 8 s capture starts 2 s after Synics loads lyrics for a supported
+browser video (Chrome, Edge, Firefox, Brave, Opera, Vivaldi). Synics waits 25 s after an unfinished attempt
+and takes up to four readings. Two readings for the same recording must agree within 500 ms. Synics applies
+the later reading and saves it to `%APPDATA%\synics\auto-offsets.json`. A positive offset shows lyrics earlier.
 
 Check:
-1. Play a music video that has a lead-in (talking or a title card) in the browser, Spotify silent. The status line
-   says `aligned: lyrics -12.3 s` (the number is how much later the lyrics are read) and the file appears; lyrics now match the singing.
+1. Play a music video in a browser, Spotify silent. After the first recognition, expect
+   `retrying alignment: offset is not confirmed`. The offset file updates when `aligned: lyrics …` appears.
 2. Play the same video again: no second capture, the saved shift is used at once.
-3. Mute the tab before it starts: after two tries the status says `not aligned: no sound from the browser`, no file entry.
-4. Seek or pause while it listens: `playback jumped while listening`, nothing saved.
+3. Mute the tab before it starts. After four attempts, expect `not aligned: no sound from the browser`.
+4. Seek or pause during a capture. Synics discards the interrupted reading. A prior saved offset stays in effect.
 5. Put the song in `offsets.json`: it is still listened to, and the hand value is added to the measured one.
 6. Delete the entry from `auto-offsets.json` to measure again. A file that isn't valid JSON is left alone (nothing is saved over it).
 
