@@ -22,8 +22,9 @@ const ALIGN_FIRST_DELAY: Duration = Duration::from_secs(2);
 const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(10);
 const ALIGN_RECHECK: Duration = Duration::from_secs(30);
 const ALIGN_ATTEMPTS: u8 = 4;
-// doubled each time Shazam still says it is asked too often, up to four times this
-const ALIGN_LIMITED_DELAY: Duration = Duration::from_secs(30);
+// doubled each time Shazam still says it is asked too often; the first refusal is mostly a brief one
+const ALIGN_LIMITED_DELAY: Duration = Duration::from_secs(5);
+const ALIGN_LIMITED_MAX: Duration = Duration::from_secs(120);
 const ALIGN_AGREEMENT_MS: u64 = 500;
 // players publish the picture after the title, sometimes showing the last song's one first
 const ART_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(2500)];
@@ -469,7 +470,9 @@ impl Align {
         let reading = match outcome {
             AlignOutcome::Cancelled => return Ok(None),
             AlignOutcome::RateLimited(asked) => {
-                let wait = asked.unwrap_or(ALIGN_LIMITED_DELAY * (1 << self.limited.min(2)));
+                let wait = asked.unwrap_or_else(|| {
+                    (ALIGN_LIMITED_DELAY * (1 << self.limited.min(8))).min(ALIGN_LIMITED_MAX)
+                });
                 self.limited = self.limited.saturating_add(1);
                 self.next_try = Instant::now() + wait;
                 self.first_miss = None;
@@ -1573,8 +1576,7 @@ mod tests {
     fn a_rate_limit_is_waited_out_and_does_not_end_the_round() {
         let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
         let mut timeline = Timeline::default();
-        // half a minute, then one, then two at the most
-        for wait in [30, 60, 120, 120, 120] {
+        for wait in [5, 10, 20, 40, 80, 120, 120] {
             assert!(
                 align
                     .observe(AlignOutcome::RateLimited(None), &mut timeline)
@@ -1591,7 +1593,7 @@ mod tests {
         // any other answer means the limit is over
         let _ = align.observe(AlignOutcome::NoMatch(secs(5)), &mut timeline);
         let _ = align.observe(AlignOutcome::RateLimited(None), &mut timeline);
-        assert!(align.next_try <= Instant::now() + secs(30));
+        assert!(align.next_try <= Instant::now() + secs(5));
     }
 
     #[test]

@@ -57,8 +57,8 @@ Silence prints `no match`; no internet prints `Shazam lookup failed`.
 In `synics --console` or the bar, the first 8 s capture starts 2 s after Synics loads lyrics for a supported
 browser video (Chrome, Edge, Firefox, Brave, Opera, Vivaldi). Capture starts are about 30 s apart during
 unverified playback and about 10 s apart when retrying. Synics stops after four consecutive failed attempts.
-When Shazam answers that it is asked too often (HTTP 429), that is not counted: Synics waits 30 s, then 60 s,
-then 120 s between tries, and prints `Shazam is busy, trying again in … s`. If the answer has a `Retry-After` header in seconds, that wait is used instead
+When Shazam answers that it is asked too often (HTTP 429), that is not counted: Synics waits 5 s, then twice as long
+each time up to 120 s, and prints `Shazam is busy, trying again in … s`. If the answer has a `Retry-After` header in seconds, that wait is used instead
 (1 hour at most).
 Two readings for the same recording must agree within 500 ms to save a new offset. Synics saves the later reading
 at the earlier sample's video position in `%APPDATA%\synics\auto-offsets.json`. A positive offset shows lyrics earlier.
