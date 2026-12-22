@@ -65,7 +65,9 @@ Check:
    `retrying alignment: offset is not confirmed`. The offset file updates when `aligned: lyrics …` appears.
 2. Play across a scene inserted between parts of the same song. Once two readings after the scene agree, check the
    lyrics there, then rewind to the earlier part. Replay the verified part and check that it uses both saved offsets
-   without capturing again. The gap mask covers the sampled part of the scene. Sparse samples leave its edges approximate.
+   without capturing again. When the new offset shows lyrics 3 s or more later than the one before it, that many
+   seconds just before its position are taken as the inserted scene and hidden. Missed samples can hide part of a
+   scene too. Both edges are approximate.
 3. Mute the tab before it starts. After four unsuccessful attempts, expect `not aligned` and the last failure reason.
 4. Seek or pause during a capture. Synics discards the interrupted reading. A prior saved offset stays in effect.
 5. Put the song in `offsets.json`: it is still listened to, and the hand value is added to the measured one.

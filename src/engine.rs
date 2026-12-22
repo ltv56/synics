@@ -1261,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_keeps_the_earlier_anchor_and_only_records_observed_gap() {
+    fn confirmation_keeps_the_earlier_anchor_and_hides_the_inserted_part() {
         let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
         let mut timeline = Timeline::default();
         timeline.set_anchor(Duration::ZERO, 0);
@@ -1292,8 +1292,10 @@ mod tests {
         );
         assert_eq!(timeline.shift_at(secs(84)), Some(0));
         assert_eq!(timeline.shift_at(secs(85)), Some(-20_100));
-        assert!(timeline.in_gap(secs(65)));
-        assert!(!timeline.in_gap(secs(75)));
+        // the missed samples stopped at 75 s, but 20.1 s were put in before 85 s
+        assert!(timeline.in_gap(secs(75)));
+        assert!(!timeline.in_gap(secs(60)));
+        assert!(!timeline.in_gap(secs(85)));
         assert!(timeline.is_checked(secs(90)));
     }
 

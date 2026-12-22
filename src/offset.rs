@@ -158,6 +158,8 @@ fn matches_song(song: &Song, artist: &str, title: &str, duration: Duration) -> b
 
 // checked ranges this close are one: playback is only looked at every so often
 const CHECKED_JOIN_MS: u64 = 1000;
+// a smaller step back is a correction, not a scene put into the video
+const MIN_INSERT_MS: u64 = 3000;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Timeline {
@@ -222,7 +224,17 @@ impl Timeline {
     }
 
     pub fn in_gap(&self, pos: Duration) -> bool {
-        self.gaps.iter().any(|span| span.contains(pos))
+        self.gaps.iter().any(|span| span.contains(pos)) || self.in_insert(pos)
+    }
+
+    // worked out from the anchors each time, so it follows an anchor learned earlier later on
+    fn in_insert(&self, pos: Duration) -> bool {
+        let next = self.anchors.partition_point(|a| a.start_ms <= millis(pos));
+        let (Some(now), Some(next)) = (self.anchor_at(pos), self.anchors.get(next)) else {
+            return false;
+        };
+        let added = u64::try_from(now.offset_ms.saturating_sub(next.offset_ms)).unwrap_or(0);
+        added >= MIN_INSERT_MS && millis(pos) >= next.start_ms.saturating_sub(added)
     }
 
     pub fn is_checked(&self, pos: Duration) -> bool {
@@ -435,6 +447,32 @@ mod tests {
         assert!(!timeline.is_checked(Duration::from_secs(96)));
         let other = loaded.timeline("dat g", "THEM", Duration::from_secs(300));
         assert_eq!(other.shift_at(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn a_later_start_of_the_song_means_an_inserted_scene_just_before_it() {
+        let ms = Duration::from_millis;
+        let mut timeline = Timeline::legacy(355);
+        timeline.set_anchor(ms(171_341), -27_000);
+        // 27.355 s more lead: the video paused the song for that long
+        assert!(!timeline.in_gap(ms(143_000)));
+        assert!(timeline.in_gap(ms(144_000)));
+        assert!(timeline.in_gap(ms(171_000)));
+        assert!(!timeline.in_gap(ms(171_341)));
+        // learning the same shift earlier moves the hidden part with it
+        timeline.set_anchor(ms(160_000), -27_000);
+        assert!(timeline.in_gap(ms(133_000)));
+        assert!(!timeline.in_gap(ms(165_000)));
+    }
+
+    #[test]
+    fn a_small_correction_or_a_cut_hides_nothing() {
+        let ms = Duration::from_millis;
+        let mut timeline = Timeline::legacy(0);
+        timeline.set_anchor(ms(60_000), -2_000);
+        timeline.set_anchor(ms(120_000), 10_000);
+        assert!(!timeline.in_gap(ms(59_000)));
+        assert!(!timeline.in_gap(ms(119_000)));
     }
 
     #[test]
