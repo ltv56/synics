@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -97,6 +98,8 @@ pub enum Command {
     SyncLine { song: u32, line: usize },
     /// Measure the shift from the sound again. The old one stays until a new one is found.
     ListenAgain,
+    /// Lyrics shown or not. Off stops listening to the browser.
+    SetLyrics(bool),
 }
 
 /// The parts of the lyric shift for one song. Positive values show lyrics earlier.
@@ -131,7 +134,7 @@ impl Timing {
             Command::ResetManual => self.set_manual(0),
             Command::SetManual(ms) => self.set_manual(ms),
             // these need the lyrics, the clock or the listener, so the loop handles them
-            Command::SyncLine { .. } | Command::ListenAgain => {}
+            Command::SyncLine { .. } | Command::ListenAgain | Command::SetLyrics(_) => {}
         }
     }
 }
@@ -298,6 +301,8 @@ enum AlignOutcome {
     NoMatch(Duration),
     RateLimited(Option<Duration>),
     Failed(String),
+    /// Stopped by us before anything was sent, so not a try.
+    Cancelled,
 }
 
 struct AlignReading {
@@ -320,15 +325,24 @@ impl AlignReading {
 }
 
 /// One try: listen to the browser for a few seconds and ask Shazam where in the song that is.
-fn align_once(exe: &str, track_name: Option<&str>, pos0: Duration, at0: Instant) -> AlignOutcome {
+fn align_once(
+    exe: &str,
+    track_name: Option<&str>,
+    pos0: Duration,
+    at0: Instant,
+    stop: &AtomicBool,
+) -> AlignOutcome {
     use AlignOutcome::Failed;
     let Some(pid) = capture::browser_pid(Some(exe)) else {
         return Failed(format!("{exe} is not running"));
     };
-    let clip = match capture::record(pid, ALIGN_CLIP) {
+    let clip = match capture::record(pid, ALIGN_CLIP, stop) {
         Ok(clip) => clip,
         Err(e) => return Failed(format!("capture failed: {e}")),
     };
+    if stop.load(Ordering::Relaxed) {
+        return AlignOutcome::Cancelled;
+    }
     if clip.samples.is_empty() {
         return Failed("no sound from the browser".into());
     }
@@ -399,6 +413,17 @@ impl Align {
         }
     }
 
+    /// With lyrics off only a round asked for by hand may listen.
+    fn may_listen(&self, lyrics_off: bool) -> bool {
+        !lyrics_off || self.manual
+    }
+
+    /// Nothing is heard from here on, so a gap can't be measured across it.
+    fn pause(&mut self) {
+        self.first_miss = None;
+        self.gap = None;
+    }
+
     fn reset_after_jump(&mut self, jumps: u32) {
         if jumps != self.jumps {
             self.jumps = jumps;
@@ -422,6 +447,7 @@ impl Align {
             self.limited = 0;
         }
         let reading = match outcome {
+            AlignOutcome::Cancelled => return Ok(None),
             AlignOutcome::RateLimited(asked) => {
                 let wait = asked.unwrap_or(ALIGN_LIMITED_DELAY * (1 << self.limited.min(2)));
                 self.limited = self.limited.saturating_add(1);
@@ -681,6 +707,9 @@ where
     let mut unsaved: Option<Instant> = None;
     let mut align: Option<Align> = None;
     let mut capturing = false;
+    // stops the recording in progress
+    let mut stop_recording = Arc::new(AtomicBool::new(false));
+    let mut lyrics_off = false;
     // the name the lyrics are filed under, to check what Shazam hears against
     let mut lyrics_name: Option<String> = None;
     let mut listen_failed = false;
@@ -849,7 +878,7 @@ where
         }
         while let Ok((on, jumps, outcome)) = align_rx.try_recv() {
             capturing = false;
-            if on != song {
+            if on != song || matches!(outcome, AlignOutcome::Cancelled) {
                 continue;
             }
             let (Some(a), Some(key)) = (align.as_mut(), current_key.as_ref()) else {
@@ -894,6 +923,7 @@ where
         if let (Some(a), Some(c), Some(key)) =
             (align.as_mut(), clock.as_ref(), current_key.as_ref())
             && !capturing
+            && a.may_listen(lyrics_off)
             && c.playing
             && Instant::now() >= a.next_try
         {
@@ -914,9 +944,11 @@ where
                 a.next_try = at0 + ALIGN_RETRY_DELAY;
                 let (exe, name) = (a.exe, a.track_name.clone());
                 let (tx, on) = (align_tx.clone(), song);
+                stop_recording = Arc::default();
+                let stop = Arc::clone(&stop_recording);
                 on_event(Event::LyricsStatus("listening for alignment".into()));
                 std::thread::spawn(move || {
-                    let outcome = align_once(exe, name.as_deref(), pos0, at0);
+                    let outcome = align_once(exe, name.as_deref(), pos0, at0, &stop);
                     let _ = tx.send((on, jumps, outcome));
                 });
             } else if near_end {
@@ -933,6 +965,17 @@ where
                 .as_ref()
                 .is_some_and(|a| a.first_miss.is_some() && a.gap.is_some());
         while let Ok(command) = commands.try_recv() {
+            // counts with nothing playing too
+            if let Command::SetLyrics(on) = command {
+                lyrics_off = !on;
+                if lyrics_off && !align.as_ref().is_some_and(|a| a.manual) {
+                    stop_recording.store(true, Ordering::Relaxed);
+                    if let Some(a) = align.as_mut() {
+                        a.pause();
+                    }
+                }
+                continue;
+            }
             if current_key.is_none() {
                 continue;
             }
@@ -990,7 +1033,9 @@ where
             current_key.as_ref(),
             lyrics.as_deref(),
             no_lyrics,
-            align.as_ref().is_some_and(|a| a.interactive),
+            align
+                .as_ref()
+                .is_some_and(|a| a.interactive && a.may_listen(lyrics_off)),
             &timing,
             Shown {
                 song,
@@ -1249,6 +1294,33 @@ mod tests {
             shift_ms,
             pos: secs(pos),
         })
+    }
+
+    #[test]
+    fn an_automatic_round_does_not_listen_while_lyrics_are_off() {
+        let align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        assert!(align.may_listen(false));
+        assert!(!align.may_listen(true));
+    }
+
+    #[test]
+    fn listen_again_works_while_lyrics_are_off_until_it_confirms_a_shift() {
+        let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
+        let mut timeline = Timeline::default();
+        assert!(align.may_listen(true));
+        assert!(align.observe(reading(None, -1200), &mut timeline).is_err());
+        assert!(align.may_listen(true));
+        assert!(align.observe(reading(None, -1200), &mut timeline).is_ok());
+        assert!(!align.may_listen(true));
+    }
+
+    #[test]
+    fn turning_lyrics_off_drops_a_half_seen_gap() {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        align.first_miss = Some(secs(60));
+        align.gap = Some((secs(60), secs(70)));
+        align.pause();
+        assert_eq!((align.first_miss, align.gap), (None, None));
     }
 
     #[test]

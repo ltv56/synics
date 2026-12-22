@@ -2,6 +2,7 @@
 //! Other programs' sound is left out, so a song in Spotify can't spoil a video's clip.
 
 use std::mem::{ManuallyDrop, size_of};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -186,8 +187,9 @@ fn activate(pid: u32) -> windows::core::Result<IAudioClient> {
         .cast()
 }
 
-/// Records `length` of whatever the browser with `pid` plays. Silence yields no samples at all.
-pub fn record(pid: u32, length: Duration) -> windows::core::Result<Clip> {
+/// Records `length` of whatever the browser with `pid` plays, or less if `stop` gets set.
+/// Silence yields no samples at all.
+pub fn record(pid: u32, length: Duration, stop: &AtomicBool) -> windows::core::Result<Clip> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let _com = ComGuard;
 
@@ -218,7 +220,7 @@ pub fn record(pid: u32, length: Duration) -> windows::core::Result<Clip> {
     let started = Instant::now();
     unsafe { client.Start()? };
     let mut samples = Vec::new();
-    while started.elapsed() < length {
+    while started.elapsed() < length && !stop.load(Ordering::Relaxed) {
         unsafe {
             while capture.GetNextPacketSize()? > 0 {
                 let mut data = std::ptr::null_mut();

@@ -14,6 +14,7 @@ mod title;
 mod tray;
 
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -156,7 +157,8 @@ fn capture_cli() -> ExitCode {
         return ExitCode::FAILURE;
     };
     println!("recording process tree of pid {pid} for {secs} s");
-    let clip = match capture::record(pid, Duration::from_secs_f64(secs)) {
+    let stop = AtomicBool::new(false);
+    let clip = match capture::record(pid, Duration::from_secs_f64(secs), &stop) {
         Ok(clip) => clip,
         Err(e) => {
             eprintln!("capture failed: {e}");

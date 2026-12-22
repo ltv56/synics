@@ -551,6 +551,7 @@ fn toggle_bar(hwnd: HWND, state: &WindowState) {
     {
         let mut ui = state.ui.borrow_mut();
         ui.user_hidden = !ui.user_hidden;
+        let _ = state.commands.send(Command::SetLyrics(!ui.user_hidden));
     }
     refresh_overlay(hwnd, state, false);
 }

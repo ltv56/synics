@@ -93,6 +93,14 @@ Check:
    `heard "…" by …` and `loaded … timed lines`; lines follow the singing. Settings… says "Listening…" meanwhile.
 2. Play a video without music. Expect `not aligned: …` after four tries and no more listening.
 
+## Lyrics off stops listening
+
+Check, hovering the tray icon for the status:
+1. Hide the bar (Ctrl+Alt+L), then play a music video not measured before. No `listening for alignment`.
+2. Show the bar. Listening starts within 10 s.
+3. Hide it during a recording. No result and no failed try.
+4. With the bar hidden, Settings… → ••• → "Listen again" still runs one round, then stops listening.
+
 ## Timing window ("Settings…" in the tray menu)
 
 Drawn like design A of https://claude.ai/artifact/8mfg2Dku9yHmzsbChBsGse: the lyrics first, on the song's picture,
