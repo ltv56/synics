@@ -80,6 +80,9 @@ Check:
 4. Seek or pause during a capture. Synics discards the interrupted reading. A prior saved offset stays in effect.
 5. Put the song in `offsets.json`: it is still listened to, and the hand value is added to the measured one.
 6. Delete the entry from `auto-offsets.json` to measure again. A file that isn't valid JSON is left alone (nothing is saved over it).
+7. Play a remix that Shazam answers as the original, such as `youtube.com/watch?v=YQ-qToZUybM`. Expect
+   `heard "Die For You", the video is "…(Remix…"` and no `aligned`. The lyrics stay up and nothing is saved.
+   An answer is used only when it and the video title agree on "remix".
 
 For the local 20 s dialogue fixture and live browser trials, run `node .local/mv-segment-check.mjs`. It uses the
 existing assets in `.local/mv-timing-bench` and `.local/mv-real-browser.mjs`, creates isolated settings and a browser

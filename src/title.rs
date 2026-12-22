@@ -84,6 +84,11 @@ pub fn candidates(title: &str, artist: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A remix has its own timing, unlike the recording it was made from.
+pub fn is_remix(title: &str) -> bool {
+    has_word(title, &["remix"])
+}
+
 /// Comparison form of a song name: credits and subtitles dropped, version tags kept.
 pub fn match_key(title: &str) -> String {
     let key = fold(&cut_feat(&drop_brackets(title, |inner| {

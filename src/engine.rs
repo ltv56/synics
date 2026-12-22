@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::art::Art;
 use crate::offset::{AutoOffsets, MIN_INSERT_MS, Offsets, Timeline, lead_from};
-use crate::{capture, lrc, lrclib, shazam, smtc};
+use crate::{capture, lrc, lrclib, shazam, smtc, title};
 
 const SMTC_POLL: Duration = Duration::from_millis(500);
 const TICK: Duration = Duration::from_millis(100);
@@ -299,6 +299,26 @@ fn shift_at_pos(found: &shazam::Found, video_pos: Duration) -> Result<i64, Strin
         .ok_or_else(|| "the sound does not fit the video's timeline".into())
 }
 
+/// The shift for an answer heard in a video. With no `track_name` the sound is naming the song.
+fn shift_for(
+    found: &shazam::Found,
+    track_name: Option<&str>,
+    video_title: &str,
+    video_pos: Duration,
+) -> Result<i64, String> {
+    // checked against the video: the lyric record's name may leave "Remix" out
+    if title::is_remix(video_title) != title::is_remix(&found.title) {
+        return Err(format!(
+            "heard \"{}\", the video is \"{video_title}\"",
+            found.title
+        ));
+    }
+    track_name.map_or_else(
+        || shift_at_pos(found, video_pos),
+        |name| shift_from(found, name, video_pos),
+    )
+}
+
 enum AlignOutcome {
     Reading(AlignReading),
     NoMatch(Duration),
@@ -343,6 +363,7 @@ impl AlignReading {
 fn align_once(
     exe: &str,
     track_name: Option<&str>,
+    video_title: &str,
     pos0: Duration,
     at0: Instant,
     stop: &AtomicBool,
@@ -364,10 +385,8 @@ fn align_once(
     // where the video was when the recording began
     let at_start = pos0 + clip.started.saturating_duration_since(at0);
     match shazam::recognise(&clip.samples) {
-        shazam::Outcome::Found(found) => match track_name.map_or_else(
-            || shift_at_pos(&found, at_start),
-            |name| shift_from(&found, name, at_start),
-        ) {
+        shazam::Outcome::Found(found) => match shift_for(&found, track_name, video_title, at_start)
+        {
             Ok(shift_ms) => AlignOutcome::Reading(AlignReading {
                 track: found,
                 shift_ms,
@@ -991,12 +1010,13 @@ where
                 capturing = true;
                 a.next_try = at0 + ALIGN_RETRY_DELAY;
                 let (exe, name) = (a.exe, a.track_name.clone());
+                let video_title = key.title.clone();
                 let (tx, on) = (align_tx.clone(), song);
                 stop_recording = Arc::default();
                 let stop = Arc::clone(&stop_recording);
                 on_event(Event::LyricsStatus("listening for alignment".into()));
                 std::thread::spawn(move || {
-                    let outcome = align_once(exe, name.as_deref(), pos0, at0, &stop);
+                    let outcome = align_once(exe, name.as_deref(), &video_title, pos0, at0, &stop);
                     let _ = tx.send((on, jumps, outcome));
                 });
             } else if near_end {
@@ -1703,6 +1723,27 @@ mod tests {
         assert!(shift_from(&found("Song [Remix]", 1.0), "Song", secs(5)).is_ok());
         // a name that is nothing but a tag is not reduced to nothing
         assert!(shift_from(&found("(Intro)", 1.0), "(Outro)", secs(5)).is_err());
+    }
+
+    #[test]
+    fn a_remix_and_the_original_do_not_share_a_shift() {
+        let cases = [
+            ("Die For You (Remix)", "Die For You"),
+            ("Song", "Song [Remix]"),
+        ];
+        for (video, heard) in cases {
+            for name in [Some(heard), None] {
+                let shift = shift_for(&found(heard, 1.0), name, video, secs(5));
+                assert!(shift.is_err(), "{video} / {heard} / {name:?}");
+            }
+        }
+        let remix = shift_for(
+            &found("She Neva Knows (CM1X Remix)", 1.0),
+            Some("She Neva Knows"),
+            "She Neva Knows (CM1X REMIX)",
+            secs(5),
+        );
+        assert!(remix.is_ok());
     }
 
     #[test]
