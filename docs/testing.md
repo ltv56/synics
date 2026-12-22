@@ -82,6 +82,17 @@ profile, and writes the combined report and logs under `.local/mv-segment-runs`.
 if Vivaldi is unavailable or already open. The test profile needs to be the only instance of the selected browser.
 If live MV playback fails, the runner checks replay against the archived MV and studio cue data.
 
+## Finding lyrics by sound
+
+When the title of a browser video (under 15 minutes) finds no lyrics, Synics listens and looks them up by the name
+Shazam gives. Two answers must agree (same recording, shift within 500 ms) before anything is shown, so expect about
+20-30 s. It gives up after four tries. Not for Spotify, mixes or network errors.
+
+Check:
+1. Play a music video whose title finds nothing. In `--console`, expect `no synced lyrics found`, then
+   `heard "…" by …` and `loaded … timed lines`; lines follow the singing. Settings… says "Listening…" meanwhile.
+2. Play a video without music. Expect `not aligned: …` after four tries and no more listening.
+
 ## Timing window ("Settings…" in the tray menu)
 
 Drawn like design A of https://claude.ai/artifact/8mfg2Dku9yHmzsbChBsGse: the lyrics first, on the song's picture,

@@ -284,6 +284,10 @@ fn shift_from(found: &shazam::Found, track_name: &str, video_pos: Duration) -> R
             found.title
         ));
     }
+    shift_at_pos(found, video_pos)
+}
+
+fn shift_at_pos(found: &shazam::Found, video_pos: Duration) -> Result<i64, String> {
     lead_from(video_pos, found.offset)
         .map(|lead| -lead)
         .ok_or_else(|| "the sound does not fit the video's timeline".into())
@@ -316,7 +320,7 @@ impl AlignReading {
 }
 
 /// One try: listen to the browser for a few seconds and ask Shazam where in the song that is.
-fn align_once(exe: &str, track_name: &str, pos0: Duration, at0: Instant) -> AlignOutcome {
+fn align_once(exe: &str, track_name: Option<&str>, pos0: Duration, at0: Instant) -> AlignOutcome {
     use AlignOutcome::Failed;
     let Some(pid) = capture::browser_pid(Some(exe)) else {
         return Failed(format!("{exe} is not running"));
@@ -331,7 +335,10 @@ fn align_once(exe: &str, track_name: &str, pos0: Duration, at0: Instant) -> Alig
     // where the video was when the recording began
     let at_start = pos0 + clip.started.saturating_duration_since(at0);
     match shazam::recognise(&clip.samples) {
-        shazam::Outcome::Found(found) => match shift_from(&found, track_name, at_start) {
+        shazam::Outcome::Found(found) => match track_name.map_or_else(
+            || shift_at_pos(&found, at_start),
+            |name| shift_from(&found, name, at_start),
+        ) {
             Ok(shift_ms) => AlignOutcome::Reading(AlignReading {
                 track: found,
                 shift_ms,
@@ -348,7 +355,10 @@ fn align_once(exe: &str, track_name: &str, pos0: Duration, at0: Instant) -> Alig
 /// Listening to the browser to find where its video starts the song.
 struct Align {
     exe: &'static str,
-    track_name: String,
+    /// The name the lyrics are filed under. `None` while the sound has to name the song.
+    track_name: Option<String>,
+    /// Title and artist the sound just named, waiting for their lyrics to be looked up.
+    heard: Option<(String, String)>,
     next_try: Instant,
     jumps: u32,
     interactive: bool,
@@ -366,7 +376,8 @@ impl Align {
     fn new(exe: &'static str, track_name: String, delay: Duration) -> Self {
         Self {
             exe,
-            track_name,
+            track_name: Some(track_name),
+            heard: None,
             next_try: Instant::now() + delay,
             jumps: 0,
             interactive: true,
@@ -377,6 +388,14 @@ impl Align {
             last_checked: None,
             first_miss: None,
             gap: None,
+        }
+    }
+
+    /// A round for a song whose title found no lyrics.
+    fn naming(exe: &'static str, delay: Duration) -> Self {
+        Self {
+            track_name: None,
+            ..Self::new(exe, String::new(), delay)
         }
     }
 
@@ -429,13 +448,18 @@ impl Align {
             }
             AlignOutcome::Reading(reading) => reading,
         };
-        self.failures = 0;
+        let naming = self.track_name.is_none();
+        // until the song has a name, only a pair of answers ends the count of tries
+        if !naming {
+            self.failures = 0;
+        }
         self.first_miss = None;
         let segment = timeline.segment_start(reading.pos);
         let known = timeline.shift_at(reading.pos);
         let same_shift =
             known.is_some_and(|ms| ms.abs_diff(reading.shift_ms) <= ALIGN_AGREEMENT_MS);
-        if same_shift && !self.manual {
+        // a shift saved earlier says nothing about which song this is
+        if same_shift && !self.manual && !naming {
             self.mark_checked(timeline, reading.pos, reading.pos);
             return Ok(None);
         }
@@ -448,6 +472,9 @@ impl Align {
                 self.readings.remove(0);
             }
             self.readings.push(reading);
+            if naming {
+                self.failures += 1;
+            }
             return Err("offset is not confirmed".into());
         };
 
@@ -463,6 +490,11 @@ impl Align {
             timeline.mark_gap(from, until);
         }
         timeline.set_anchor(start, reading.shift_ms);
+        if naming {
+            self.failures = 0;
+            self.track_name = Some(reading.track.title.clone());
+            self.heard = Some((reading.track.title.clone(), reading.track.artist.clone()));
+        }
         self.mark_checked(timeline, first, reading.pos);
         Ok(Some(reading.shift_ms))
     }
@@ -518,6 +550,19 @@ fn fetch_art(tx: &mpsc::Sender<(u32, Art)>, song: u32, app: &str, title: &str) {
     }
 }
 
+fn fetch_lyrics(
+    tx: mpsc::Sender<(u32, lrclib::FetchOutcome)>,
+    song: u32,
+    title: String,
+    artist: String,
+    duration: Duration,
+) {
+    std::thread::spawn(move || {
+        let res = lrclib::Client::new().fetch(&title, &artist, duration);
+        let _ = tx.send((song, res));
+    });
+}
+
 /// A fresh round of listening, asked for by hand. `None` if this song cannot be listened to
 /// or a round is already going.
 fn listen_again(running: bool, app: &str, track_name: Option<&str>) -> Option<Align> {
@@ -543,7 +588,7 @@ fn timing_view(
 ) -> TimingView {
     let state = match key {
         None => TimingState::Nothing,
-        Some(_) if lyrics.is_some() && listening => TimingState::Listening,
+        Some(_) if listening => TimingState::Listening,
         Some(_) if lyrics.is_some() => TimingState::Ready,
         Some(_) if no_lyrics => TimingState::NoLyrics,
         Some(_) => TimingState::Loading,
@@ -717,15 +762,13 @@ where
                                         "skipped: video-length timeline".into(),
                                     ));
                                 } else {
-                                    let (tx, on) = (tx.clone(), song);
-                                    let title = track.title.clone();
-                                    let artist = track.artist.clone();
-                                    let dur = track.duration;
-                                    std::thread::spawn(move || {
-                                        let client = lrclib::Client::new();
-                                        let res = client.fetch(&title, &artist, dur);
-                                        let _ = tx.send((on, res));
-                                    });
+                                    fetch_lyrics(
+                                        tx.clone(),
+                                        song,
+                                        track.title.clone(),
+                                        track.artist.clone(),
+                                        track.duration,
+                                    );
                                 }
                             } else if let Some(c) = clock.as_mut() {
                                 c.sync(track);
@@ -768,7 +811,11 @@ where
                     text = sung_text(&found.lines);
                     lyrics = Some(found.lines);
                     lyrics_name = Some(found.track_name.clone());
-                    if let Some(exe) = capture::browser_exe(&key.app) {
+                    no_lyrics = false;
+                    if let Some(a) = align.as_mut() {
+                        // the round that named the song goes on, keeping what it confirmed
+                        a.track_name = Some(found.track_name);
+                    } else if let Some(exe) = capture::browser_exe(&key.app) {
                         let mut round = Align::new(exe, found.track_name, ALIGN_FIRST_DELAY);
                         if let Some(c) = &clock {
                             round.jumps = c.jumps;
@@ -780,9 +827,18 @@ where
                 lrclib::FetchOutcome::NotFound => {
                     no_lyrics = true;
                     on_event(Event::LyricsStatus("no synced lyrics found".into()));
+                    // a round already there means this was the lookup by the heard name
+                    if align.take().is_none()
+                        && let Some(exe) = capture::browser_exe(&key.app)
+                    {
+                        let mut round = Align::naming(exe, ALIGN_FIRST_DELAY);
+                        round.jumps = clock.as_ref().map_or(0, |c| c.jumps);
+                        align = Some(round);
+                    }
                 }
                 lrclib::FetchOutcome::NetworkError(err) => {
                     no_lyrics = true;
+                    align = None;
                     on_event(Event::LyricsStatus(format!("lyrics fetch failed: {err}")));
                 }
             }
@@ -814,6 +870,14 @@ where
                             "aligned: lyrics {}",
                             seconds(ms)
                         )));
+                    }
+                    if let Some((title, artist)) = a.heard.take() {
+                        no_lyrics = false;
+                        on_event(Event::LyricsStatus(format!(
+                            "heard \"{title}\" by {artist}"
+                        )));
+                        let title = without_tags(&title).to_string();
+                        fetch_lyrics(tx.clone(), song, title, artist, key.duration);
                     }
                 }
                 Err(failure) if a.failures >= ALIGN_ATTEMPTS => {
@@ -852,7 +916,7 @@ where
                 let (tx, on) = (align_tx.clone(), song);
                 on_event(Event::LyricsStatus("listening for alignment".into()));
                 std::thread::spawn(move || {
-                    let outcome = align_once(exe, &name, pos0, at0);
+                    let outcome = align_once(exe, name.as_deref(), pos0, at0);
                     let _ = tx.send((on, jumps, outcome));
                 });
             } else if near_end {
@@ -1119,7 +1183,7 @@ mod tests {
             (round.exe, round.failures, round.manual),
             ("chrome.exe", 0, true)
         );
-        assert_eq!(round.track_name, "Chờ chút");
+        assert_eq!(round.track_name.as_deref(), Some("Chờ chút"));
         assert!(listen_again(true, "Chrome", Some("x")).is_none());
         assert!(listen_again(false, "Spotify.exe", Some("x")).is_none());
         assert!(listen_again(false, "Chrome", None).is_none());
@@ -1524,5 +1588,59 @@ mod tests {
         };
         assert!(key(849) != key(284));
         assert!(key(284) == key(285));
+    }
+
+    #[test]
+    fn one_answer_never_names_a_song_even_if_its_shift_was_saved_before() {
+        let mut align = Align::naming("chrome.exe", Duration::ZERO);
+        let mut timeline = Timeline::default();
+        timeline.set_anchor(Duration::ZERO, -1200);
+        assert!(
+            align
+                .observe(reading(Some("1"), -1200), &mut timeline)
+                .is_err()
+        );
+        assert_eq!(align.heard, None);
+    }
+
+    #[test]
+    fn two_agreeing_answers_name_the_song_and_give_its_shift() {
+        let mut align = Align::naming("chrome.exe", Duration::ZERO);
+        let mut timeline = Timeline::default();
+        assert!(
+            align
+                .observe(reading(Some("1"), -1200), &mut timeline)
+                .is_err()
+        );
+        assert_eq!(
+            align.observe(reading(Some("1"), -1100), &mut timeline),
+            Ok(Some(-1100))
+        );
+        assert_eq!(align.heard, Some(("Song".into(), "x".into())));
+        assert_eq!(align.track_name.as_deref(), Some("Song"));
+        assert_eq!(align.failures, 0);
+    }
+
+    #[test]
+    fn a_song_is_not_named_after_four_answers_that_disagree() {
+        let mut align = Align::naming("chrome.exe", Duration::ZERO);
+        let mut timeline = Timeline::default();
+        for id in ["1", "2", "3", "4"] {
+            assert!(align.observe(reading(Some(id), 0), &mut timeline).is_err());
+        }
+        assert_eq!(align.failures, ALIGN_ATTEMPTS);
+    }
+
+    #[test]
+    fn view_says_listening_while_the_sound_is_used_to_find_lyrics() {
+        let v = timing_view(
+            Some(&song("Chrome")),
+            None,
+            true,
+            true,
+            &Timing::default(),
+            hidden(&Arc::default()),
+        );
+        assert_eq!(v.state, TimingState::Listening);
     }
 }
