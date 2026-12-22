@@ -145,11 +145,116 @@ fn find_song<'a>(
     duration: Duration,
 ) -> Option<&'a Song> {
     let (artist, title) = (fold(artist), fold(title));
-    songs.iter().find(|s| {
-        s.duration_secs.abs_diff(duration.as_secs()) <= DURATION_SLACK_SECS
-            && fold(&s.artist) == artist
-            && fold(&s.title) == title
-    })
+    songs
+        .iter()
+        .find(|s| matches_song(s, &artist, &title, duration))
+}
+
+fn matches_song(song: &Song, artist: &str, title: &str, duration: Duration) -> bool {
+    song.duration_secs.abs_diff(duration.as_secs()) <= DURATION_SLACK_SECS
+        && fold(&song.artist) == artist
+        && fold(&song.title) == title
+}
+
+// checked ranges this close are one: playback is only looked at every so often
+const CHECKED_JOIN_MS: u64 = 1000;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Timeline {
+    anchors: Vec<Anchor>,
+    gaps: Vec<Span>,
+    checked: Vec<Span>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Anchor {
+    start_ms: u64,
+    offset_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Span {
+    from_ms: u64,
+    until_ms: u64,
+}
+
+fn millis(pos: Duration) -> u64 {
+    u64::try_from(pos.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Span {
+    fn contains(self, pos: Duration) -> bool {
+        (self.from_ms..self.until_ms).contains(&millis(pos))
+    }
+}
+
+impl Timeline {
+    fn legacy(offset_ms: i64) -> Self {
+        let mut timeline = Self::default();
+        timeline.set_anchor(Duration::ZERO, offset_ms);
+        timeline
+    }
+
+    fn anchor_at(&self, pos: Duration) -> Option<&Anchor> {
+        let index = self.anchors.partition_point(|a| a.start_ms <= millis(pos));
+        index.checked_sub(1).map(|i| &self.anchors[i])
+    }
+
+    pub fn shift_at(&self, pos: Duration) -> Option<i64> {
+        self.anchor_at(pos).map(|a| a.offset_ms)
+    }
+
+    pub fn segment_start(&self, pos: Duration) -> Option<Duration> {
+        self.anchor_at(pos)
+            .map(|a| Duration::from_millis(a.start_ms))
+    }
+
+    pub fn set_anchor(&mut self, pos: Duration, offset_ms: i64) {
+        let start_ms = millis(pos);
+        let anchor = Anchor {
+            start_ms,
+            offset_ms,
+        };
+        match self.anchors.binary_search_by_key(&start_ms, |a| a.start_ms) {
+            Ok(i) => self.anchors[i] = anchor,
+            Err(i) => self.anchors.insert(i, anchor),
+        }
+    }
+
+    pub fn in_gap(&self, pos: Duration) -> bool {
+        self.gaps.iter().any(|span| span.contains(pos))
+    }
+
+    pub fn is_checked(&self, pos: Duration) -> bool {
+        self.checked.iter().any(|span| span.contains(pos))
+    }
+
+    pub fn mark_gap(&mut self, from: Duration, until: Duration) {
+        Self::extend(&mut self.gaps, from, until, 0);
+    }
+
+    pub fn mark_checked(&mut self, from: Duration, until: Duration) {
+        Self::extend(&mut self.checked, from, until, CHECKED_JOIN_MS);
+    }
+
+    fn extend(spans: &mut Vec<Span>, from: Duration, until: Duration, join_ms: u64) {
+        let (from_ms, until_ms) = (millis(from), millis(until));
+        if from_ms >= until_ms {
+            return;
+        }
+        let mut merged = Span { from_ms, until_ms };
+        spans.retain(|span| {
+            if span.until_ms.saturating_add(join_ms) < merged.from_ms
+                || span.from_ms > merged.until_ms.saturating_add(join_ms)
+            {
+                return true;
+            }
+            merged.from_ms = merged.from_ms.min(span.from_ms);
+            merged.until_ms = merged.until_ms.max(span.until_ms);
+            false
+        });
+        spans.push(merged);
+    }
 }
 
 /// Corrections measured from the sound, kept in `%APPDATA%\synics\auto-offsets.json`.
@@ -157,7 +262,15 @@ fn find_song<'a>(
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoOffsets {
-    songs: Vec<Song>,
+    songs: Vec<AutoSong>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AutoSong {
+    #[serde(flatten)]
+    song: Song,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline: Option<Timeline>,
 }
 
 impl AutoOffsets {
@@ -173,21 +286,50 @@ impl AutoOffsets {
         read_json(path).unwrap_or_default()
     }
 
-    pub fn get(&self, artist: &str, title: &str, duration: Duration) -> Option<i64> {
-        find_song(&self.songs, artist, title, duration).map(|s| s.offset_ms)
+    pub fn timeline(&self, artist: &str, title: &str, duration: Duration) -> Timeline {
+        let (artist, title) = (fold(artist), fold(title));
+        self.songs
+            .iter()
+            .find(|entry| matches_song(&entry.song, &artist, &title, duration))
+            .map_or_else(Timeline::default, |entry| {
+                entry
+                    .timeline
+                    .clone()
+                    .unwrap_or_else(|| Timeline::legacy(entry.song.offset_ms))
+            })
     }
 
     /// Saves one result. Returns false, leaving the file as it was, if it could not be written.
-    pub fn put(artist: &str, title: &str, duration: Duration, offset_ms: i64) -> bool {
-        Self::path().is_some_and(|p| Self::put_to(&p, artist, title, duration, offset_ms))
+    pub fn put(artist: &str, title: &str, duration: Duration, timeline: &Timeline) -> bool {
+        Self::path().is_some_and(|p| Self::put_to(&p, artist, title, duration, timeline))
     }
 
-    fn put_to(path: &Path, artist: &str, title: &str, duration: Duration, offset_ms: i64) -> bool {
+    fn put_to(
+        path: &Path,
+        artist: &str,
+        title: &str,
+        duration: Duration,
+        timeline: &Timeline,
+    ) -> bool {
         // read again so a result saved meanwhile is kept; a file we cannot read is not ours to replace
         let Some(mut all) = read_json::<Self>(path) else {
             return false;
         };
-        upsert(&mut all.songs, artist, title, duration, offset_ms);
+        let Some(first) = timeline.anchors.first() else {
+            return false;
+        };
+        let (fa, ft) = (fold(artist), fold(title));
+        all.songs
+            .retain(|entry| !matches_song(&entry.song, &fa, &ft, duration));
+        all.songs.push(AutoSong {
+            song: Song {
+                artist: artist.into(),
+                title: title.into(),
+                duration_secs: duration.as_secs(),
+                offset_ms: first.offset_ms,
+            },
+            timeline: Some(timeline.clone()),
+        });
         write_json(path, &all)
     }
 }
@@ -274,26 +416,66 @@ mod tests {
     fn auto_offset_is_stored_and_found_again() {
         let path = scratch("store");
         let secs = Duration::from_secs(268);
-        assert_eq!(AutoOffsets::load_from(&path).get("a", "t", secs), None);
-        assert!(AutoOffsets::put_to(&path, "Đạt G", "Thêm", secs, -27_500));
+        fs::write(&path, r#"{"songs":[{"artist":"Đạt G","title":"Thêm","duration_secs":268,"offset_ms":-27500}]}"#).unwrap();
+        let mut timeline = AutoOffsets::load_from(&path).timeline("a", "t", secs);
+        assert_eq!(timeline.shift_at(Duration::ZERO), None);
+        timeline = AutoOffsets::load_from(&path).timeline("dat g", "THEM", secs);
+        assert_eq!(timeline.shift_at(Duration::ZERO), Some(-27_500));
+        assert!(!timeline.is_checked(Duration::ZERO));
+        timeline.set_anchor(Duration::from_secs(90), -47_500);
+        timeline.mark_gap(Duration::from_secs(65), Duration::from_secs(75));
+        timeline.mark_checked(Duration::from_secs(60), Duration::from_secs(95));
+        assert!(AutoOffsets::put_to(&path, "Đạt G", "Thêm", secs, &timeline));
         let loaded = AutoOffsets::load_from(&path);
-        assert_eq!(
-            loaded.get("dat g", "THEM", Duration::from_secs(269)),
-            Some(-27_500)
-        );
-        assert_eq!(loaded.get("dat g", "THEM", Duration::from_secs(300)), None);
+        let timeline = loaded.timeline("dat g", "THEM", Duration::from_secs(269));
+        assert_eq!(timeline.shift_at(Duration::from_secs(89)), Some(-27_500));
+        assert_eq!(timeline.shift_at(Duration::from_secs(90)), Some(-47_500));
+        assert!(timeline.in_gap(Duration::from_secs(70)));
+        assert!(timeline.is_checked(Duration::from_secs(93)));
+        assert!(!timeline.is_checked(Duration::from_secs(96)));
+        let other = loaded.timeline("dat g", "THEM", Duration::from_secs(300));
+        assert_eq!(other.shift_at(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn checks_a_poll_apart_leave_no_hole_to_listen_in() {
+        let ms = Duration::from_millis;
+        let mut timeline = Timeline::default();
+        timeline.mark_checked(ms(107_801), ms(196_171));
+        timeline.mark_checked(ms(196_236), ms(204_274));
+        assert!(timeline.is_checked(ms(196_200)));
+        timeline.mark_checked(ms(210_000), ms(218_000));
+        assert!(!timeline.is_checked(ms(207_000)));
     }
 
     #[test]
     fn a_new_result_for_the_same_video_replaces_the_old_one_and_keeps_the_others() {
         let path = scratch("replace");
         let secs = Duration::from_secs(200);
-        assert!(AutoOffsets::put_to(&path, "a", "one", secs, 1000));
-        assert!(AutoOffsets::put_to(&path, "a", "two", secs, 2000));
-        assert!(AutoOffsets::put_to(&path, "a", "one", secs, 3000));
+        assert!(AutoOffsets::put_to(
+            &path,
+            "a",
+            "one",
+            secs,
+            &Timeline::legacy(1000)
+        ));
+        assert!(AutoOffsets::put_to(
+            &path,
+            "a",
+            "two",
+            secs,
+            &Timeline::legacy(2000)
+        ));
+        assert!(AutoOffsets::put_to(
+            &path,
+            "a",
+            "one",
+            secs,
+            &Timeline::legacy(3000)
+        ));
         let loaded = AutoOffsets::load_from(&path);
-        assert_eq!(loaded.get("a", "one", secs), Some(3000));
-        assert_eq!(loaded.get("a", "two", secs), Some(2000));
+        assert_eq!(loaded.timeline("a", "one", secs).shift_at(secs), Some(3000));
+        assert_eq!(loaded.timeline("a", "two", secs).shift_at(secs), Some(2000));
     }
 
     #[test]
@@ -301,10 +483,18 @@ mod tests {
         let path = scratch("broken");
         fs::write(&path, "{ not json").unwrap();
         assert_eq!(
-            AutoOffsets::load_from(&path).get("a", "t", Duration::ZERO),
+            AutoOffsets::load_from(&path)
+                .timeline("a", "t", Duration::ZERO)
+                .shift_at(Duration::ZERO),
             None
         );
-        assert!(!AutoOffsets::put_to(&path, "a", "t", Duration::ZERO, 5));
+        assert!(!AutoOffsets::put_to(
+            &path,
+            "a",
+            "t",
+            Duration::ZERO,
+            &Timeline::legacy(5)
+        ));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
     }
 

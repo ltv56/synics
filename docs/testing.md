@@ -55,18 +55,27 @@ Silence prints `no match`; no internet prints `Shazam lookup failed`.
 ## Automatic alignment of browser videos
 
 In `synics --console` or the bar, the first 8 s capture starts 2 s after Synics loads lyrics for a supported
-browser video (Chrome, Edge, Firefox, Brave, Opera, Vivaldi). Synics waits 25 s after an unfinished attempt
-and takes up to four readings. Two readings for the same recording must agree within 500 ms. Synics applies
-the later reading and saves it to `%APPDATA%\synics\auto-offsets.json`. A positive offset shows lyrics earlier.
+browser video (Chrome, Edge, Firefox, Brave, Opera, Vivaldi). Capture starts are about 30 s apart during
+unverified playback and about 10 s apart when retrying. Synics stops after four consecutive failed attempts.
+Two readings for the same recording must agree within 500 ms to save a new offset. Synics saves the later reading
+at the earlier sample's video position in `%APPDATA%\synics\auto-offsets.json`. A positive offset shows lyrics earlier.
 
 Check:
 1. Play a music video in a browser, Spotify silent. After the first recognition, expect
    `retrying alignment: offset is not confirmed`. The offset file updates when `aligned: lyrics …` appears.
-2. Play the same video again: no second capture, the saved shift is used at once.
-3. Mute the tab before it starts. After four attempts, expect `not aligned: no sound from the browser`.
+2. Play across a scene inserted between parts of the same song. Once two readings after the scene agree, check the
+   lyrics there, then rewind to the earlier part. Replay the verified part and check that it uses both saved offsets
+   without capturing again. The gap mask covers the sampled part of the scene. Sparse samples leave its edges approximate.
+3. Mute the tab before it starts. After four unsuccessful attempts, expect `not aligned` and the last failure reason.
 4. Seek or pause during a capture. Synics discards the interrupted reading. A prior saved offset stays in effect.
 5. Put the song in `offsets.json`: it is still listened to, and the hand value is added to the measured one.
 6. Delete the entry from `auto-offsets.json` to measure again. A file that isn't valid JSON is left alone (nothing is saved over it).
+
+For the local 20 s dialogue fixture and live browser trials, run `node .local/mv-segment-check.mjs`. It uses the
+existing assets in `.local/mv-timing-bench` and `.local/mv-real-browser.mjs`, creates isolated settings and a browser
+profile, and writes the combined report and logs under `.local/mv-segment-runs`. It tries Vivaldi first, then Edge
+if Vivaldi is unavailable or already open. The test profile needs to be the only instance of the selected browser.
+If live MV playback fails, the runner checks replay against the archived MV and studio cue data.
 
 ## Timing window ("Settings…" in the tray menu)
 

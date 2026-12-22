@@ -3,7 +3,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::art::Art;
-use crate::offset::{AutoOffsets, Offsets, lead_from};
+use crate::offset::{AutoOffsets, Offsets, Timeline, lead_from};
 use crate::{capture, lrc, lrclib, shazam, smtc};
 
 const SMTC_POLL: Duration = Duration::from_millis(500);
@@ -18,7 +18,8 @@ const LEAD_MS: i64 = 150;
 // how long to listen to a browser for Shazam, and when to take another reading
 const ALIGN_CLIP: Duration = Duration::from_secs(8);
 const ALIGN_FIRST_DELAY: Duration = Duration::from_secs(2);
-const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(25);
+const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(10);
+const ALIGN_RECHECK: Duration = Duration::from_secs(30);
 const ALIGN_ATTEMPTS: u8 = 4;
 const ALIGN_AGREEMENT_MS: u64 = 500;
 // players publish the picture after the title, sometimes showing the last song's one first
@@ -288,12 +289,14 @@ fn shift_from(found: &shazam::Found, track_name: &str, video_pos: Duration) -> R
 
 enum AlignOutcome {
     Reading(AlignReading),
+    NoMatch(Duration),
     Failed(String),
 }
 
 struct AlignReading {
     track: shazam::Found,
     shift_ms: i64,
+    pos: Duration,
 }
 
 impl AlignReading {
@@ -329,10 +332,11 @@ fn align_once(exe: &str, track_name: &str, pos0: Duration, at0: Instant) -> Alig
             Ok(shift_ms) => AlignOutcome::Reading(AlignReading {
                 track: found,
                 shift_ms,
+                pos: at_start,
             }),
             Err(e) => Failed(e),
         },
-        shazam::Outcome::NoMatch => Failed("song not recognised".into()),
+        shazam::Outcome::NoMatch => AlignOutcome::NoMatch(at_start),
         shazam::Outcome::Error(e) => Failed(format!("shazam: {e}")),
     }
 }
@@ -341,10 +345,15 @@ fn align_once(exe: &str, track_name: &str, pos0: Duration, at0: Instant) -> Alig
 struct Align {
     exe: &'static str,
     track_name: String,
-    attempts: u8,
     next_try: Instant,
-    busy: bool,
+    jumps: u32,
+    interactive: bool,
+    manual: bool,
+    failures: u8,
     readings: Vec<AlignReading>,
+    last_checked: Option<Duration>,
+    first_miss: Option<Duration>,
+    gap: Option<(Duration, Duration)>,
 }
 
 impl Align {
@@ -352,45 +361,101 @@ impl Align {
         Self {
             exe,
             track_name,
-            attempts: 0,
             next_try: Instant::now() + delay,
-            busy: false,
+            jumps: 0,
+            interactive: true,
+            manual: false,
+            failures: 0,
             readings: Vec::new(),
+            last_checked: None,
+            first_miss: None,
+            gap: None,
         }
     }
 
-    fn accept(&mut self, outcome: AlignOutcome, jumped: bool) -> Result<Option<i64>, String> {
-        let reading = match outcome {
-            AlignOutcome::Reading(_) if jumped => {
-                return Err("playback jumped while listening".into());
-            }
-            AlignOutcome::Reading(reading) => reading,
-            AlignOutcome::Failed(e) => return Err(e),
-        };
-        if self
-            .readings
-            .iter()
-            .any(|prior| prior.agrees_with(&reading))
-        {
-            return Ok(Some(reading.shift_ms));
+    fn reset_after_jump(&mut self, jumps: u32) {
+        if jumps != self.jumps {
+            self.jumps = jumps;
+            self.next_try = Instant::now() + ALIGN_FIRST_DELAY;
+            self.failures = 0;
+            self.readings.clear();
+            self.last_checked = None;
+            self.first_miss = None;
+            self.gap = None;
         }
-        self.readings.push(reading);
-        Ok(None)
     }
 
-    fn apply_reading(
+    fn observe(
         &mut self,
         outcome: AlignOutcome,
-        jumped: bool,
-        timing: &mut Timing,
-        save: impl FnOnce(i64),
+        timeline: &mut Timeline,
     ) -> Result<Option<i64>, String> {
-        let confirmed = self.accept(outcome, jumped)?;
-        if let Some(ms) = confirmed {
-            timing.auto_ms = Some(ms);
-            save(ms);
+        let reading = match outcome {
+            AlignOutcome::NoMatch(pos) => {
+                self.failures += 1;
+                let first = *self.first_miss.get_or_insert(pos);
+                if first < pos && !self.manual && timeline.shift_at(first).is_some() {
+                    self.gap = Some((first, pos));
+                }
+                return Err("song not recognised".into());
+            }
+            AlignOutcome::Failed(e) => {
+                self.failures += 1;
+                self.first_miss = None;
+                return Err(e);
+            }
+            AlignOutcome::Reading(reading) => reading,
+        };
+        self.failures = 0;
+        self.first_miss = None;
+        let segment = timeline.segment_start(reading.pos);
+        let known = timeline.shift_at(reading.pos);
+        let same_shift =
+            known.is_some_and(|ms| ms.abs_diff(reading.shift_ms) <= ALIGN_AGREEMENT_MS);
+        if same_shift && !self.manual {
+            self.mark_checked(timeline, reading.pos, reading.pos);
+            return Ok(None);
         }
-        Ok(confirmed)
+
+        let first = self.readings.iter().find(|prior| {
+            prior.agrees_with(&reading) && timeline.segment_start(prior.pos) == segment
+        });
+        let Some(first) = first.map(|prior| prior.pos) else {
+            if self.readings.len() >= usize::from(ALIGN_ATTEMPTS) {
+                self.readings.remove(0);
+            }
+            self.readings.push(reading);
+            return Err("offset is not confirmed".into());
+        };
+
+        let start = if same_shift {
+            segment.unwrap_or(first)
+        } else {
+            first
+        };
+        if let Some((from, until)) = self.gap
+            && until <= start
+            && known.is_some_and(|ms| ms > reading.shift_ms)
+        {
+            timeline.mark_gap(from, until);
+        }
+        timeline.set_anchor(start, reading.shift_ms);
+        self.mark_checked(timeline, first, reading.pos);
+        Ok(Some(reading.shift_ms))
+    }
+
+    fn mark_checked(&mut self, timeline: &mut Timeline, first: Duration, latest: Duration) {
+        let through = latest.saturating_add(ALIGN_CLIP);
+        let from = self
+            .last_checked
+            .replace(through)
+            .map_or(first, |last| last.min(first));
+        timeline.mark_checked(from, through);
+        self.next_try += ALIGN_RECHECK - ALIGN_RETRY_DELAY;
+        self.readings.clear();
+        self.gap = None;
+        self.interactive = false;
+        self.manual = false;
     }
 }
 
@@ -436,11 +501,13 @@ fn listen_again(running: bool, app: &str, track_name: Option<&str>) -> Option<Al
     if running {
         return None;
     }
-    Some(Align::new(
+    let mut round = Align::new(
         capture::browser_exe(app)?,
         track_name?.to_string(),
         Duration::ZERO,
-    ))
+    );
+    round.manual = true;
+    Some(round)
 }
 
 fn timing_view(
@@ -541,11 +608,11 @@ where
     let mut art: Option<Arc<Art>> = None;
     let (art_tx, art_rx) = mpsc::channel::<(u32, Art)>();
     let mut timing = Timing::default();
+    let mut timeline = Timeline::default();
     // set when a hand change is waiting to be written, to the time of the last change
     let mut unsaved: Option<Instant> = None;
-    // a saved measurement for this song means no listening
-    let mut may_align = false;
     let mut align: Option<Align> = None;
+    let mut capturing = false;
     // the name the lyrics are filed under, to check what Shazam hears against
     let mut lyrics_name: Option<String> = None;
     let mut listen_failed = false;
@@ -606,7 +673,7 @@ where
                                 listen_failed = false;
                                 // read on each new track, so a hand edit needs no restart
                                 let offsets = Offsets::load();
-                                let measured = AutoOffsets::load().get(
+                                timeline = AutoOffsets::load().timeline(
                                     &track.artist,
                                     &track.title,
                                     track.duration,
@@ -618,9 +685,8 @@ where
                                         &track.title,
                                         track.duration,
                                     ),
-                                    auto_ms: measured,
+                                    auto_ms: timeline.shift_at(track.position),
                                 };
-                                may_align = measured.is_none();
 
                                 if track.duration >= VIDEO_MAX_DURATION {
                                     no_lyrics = true;
@@ -679,8 +745,13 @@ where
                     text = sung_text(&found.lines);
                     lyrics = Some(found.lines);
                     lyrics_name = Some(found.track_name.clone());
-                    if may_align && let Some(exe) = capture::browser_exe(&key.app) {
-                        align = Some(Align::new(exe, found.track_name, ALIGN_FIRST_DELAY));
+                    if let Some(exe) = capture::browser_exe(&key.app) {
+                        let mut round = Align::new(exe, found.track_name, ALIGN_FIRST_DELAY);
+                        if let Some(c) = &clock {
+                            round.jumps = c.jumps;
+                            round.interactive = timeline.shift_at(c.now()).is_none();
+                        }
+                        align = Some(round);
                     }
                 }
                 lrclib::FetchOutcome::NotFound => {
@@ -694,60 +765,84 @@ where
             }
         }
 
+        if let (Some(a), Some(c)) = (align.as_mut(), clock.as_ref()) {
+            a.reset_after_jump(c.jumps);
+        }
         while let Ok((on, jumps, outcome)) = align_rx.try_recv() {
+            capturing = false;
             if on != song {
                 continue;
             }
             let (Some(a), Some(key)) = (align.as_mut(), current_key.as_ref()) else {
                 continue;
             };
-            a.busy = false;
-            let jumped = clock.as_ref().is_none_or(|c| c.jumps != jumps);
-            let result = a.apply_reading(outcome, jumped, &mut timing, |ms| {
-                if !AutoOffsets::put(&key.artist, &key.title, key.duration, ms) {
-                    eprintln!("auto-offsets.json not updated: it could not be read or written");
+            if clock.as_ref().is_none_or(|c| c.jumps != jumps) {
+                continue;
+            }
+            match a.observe(outcome, &mut timeline) {
+                Ok(shift) => {
+                    if !AutoOffsets::put(&key.artist, &key.title, key.duration, &timeline) {
+                        eprintln!("auto-offsets.json not updated: it could not be read or written");
+                    }
+                    if let Some(ms) = shift {
+                        on_event(Event::LyricsStatus(format!(
+                            "aligned: lyrics {}",
+                            seconds(ms)
+                        )));
+                    }
                 }
-            });
-            let failure = match result {
-                Ok(Some(ms)) => {
-                    on_event(Event::LyricsStatus(format!(
-                        "aligned: lyrics {}",
-                        seconds(ms)
-                    )));
+                Err(failure) if a.failures >= ALIGN_ATTEMPTS => {
+                    on_event(Event::LyricsStatus(format!("not aligned: {failure}")));
+                    listen_failed = true;
                     align = None;
-                    continue;
                 }
-                Ok(None) => "offset is not confirmed".into(),
-                Err(e) => e,
-            };
-            if a.attempts >= ALIGN_ATTEMPTS {
-                on_event(Event::LyricsStatus(format!("not aligned: {failure}")));
-                listen_failed = true;
-                align = None;
-            } else {
-                on_event(Event::LyricsStatus(format!(
+                Err(failure) => on_event(Event::LyricsStatus(format!(
                     "retrying alignment: {failure}"
-                )));
-                a.next_try = Instant::now() + ALIGN_RETRY_DELAY;
+                ))),
             }
         }
 
-        if let (Some(a), Some(c)) = (align.as_mut(), clock.as_ref())
-            && !a.busy
+        if let (Some(a), Some(c), Some(key)) =
+            (align.as_mut(), clock.as_ref(), current_key.as_ref())
+            && !capturing
             && c.playing
             && Instant::now() >= a.next_try
         {
-            a.busy = true;
-            a.attempts += 1;
             let (pos0, at0, jumps) = (c.now(), Instant::now(), c.jumps);
-            let (exe, name) = (a.exe, a.track_name.clone());
-            let (tx, on) = (align_tx.clone(), song);
-            std::thread::spawn(move || {
-                let outcome = align_once(exe, &name, pos0, at0);
-                let _ = tx.send((on, jumps, outcome));
-            });
+            let needs_pair = a.readings.is_empty();
+            let remaining = key.duration.saturating_sub(pos0);
+            let near_end = !key.duration.is_zero()
+                && remaining
+                    < ALIGN_CLIP
+                        + if needs_pair {
+                            ALIGN_RETRY_DELAY
+                        } else {
+                            Duration::ZERO
+                        };
+            let checking = a.manual || a.failures > 0 || !needs_pair || !timeline.is_checked(pos0);
+            if checking && (a.manual || !near_end) {
+                capturing = true;
+                a.next_try = at0 + ALIGN_RETRY_DELAY;
+                let (exe, name) = (a.exe, a.track_name.clone());
+                let (tx, on) = (align_tx.clone(), song);
+                on_event(Event::LyricsStatus("listening for alignment".into()));
+                std::thread::spawn(move || {
+                    let outcome = align_once(exe, &name, pos0, at0);
+                    let _ = tx.send((on, jumps, outcome));
+                });
+            } else if near_end {
+                a.interactive = false;
+                a.first_miss = None;
+                a.gap = None;
+            }
         }
 
+        let video_pos = clock.as_ref().map(Clock::now);
+        timing.auto_ms = video_pos.and_then(|pos| timeline.shift_at(pos));
+        let in_gap = video_pos.is_some_and(|pos| timeline.in_gap(pos))
+            || align
+                .as_ref()
+                .is_some_and(|a| a.first_miss.is_some() && a.gap.is_some());
         while let Ok(command) = commands.try_recv() {
             if current_key.is_none() {
                 continue;
@@ -766,8 +861,8 @@ where
                 }
                 Command::ListenAgain => {
                     let app = current_key.as_ref().map_or("", |k| k.app.as_str());
-                    if let Some(round) = listen_again(align.is_some(), app, lyrics_name.as_deref())
-                    {
+                    if let Some(mut round) = listen_again(capturing, app, lyrics_name.as_deref()) {
+                        round.jumps = clock.as_ref().map_or(0, |c| c.jumps);
                         align = Some(round);
                         listen_failed = false;
                     }
@@ -786,10 +881,11 @@ where
             save_pending(&mut unsaved, current_key.as_ref(), &timing);
         }
 
+        let visible_lyrics = if in_gap { None } else { lyrics.as_deref() };
         let display = compute_display(
             current_key.as_ref(),
             clock.as_ref(),
-            lyrics.as_deref(),
+            visible_lyrics,
             timing.total(),
         );
         if display != last_display {
@@ -797,15 +893,15 @@ where
             on_event(Event::Display(display));
         }
 
-        let current = match (&lyrics, &clock) {
-            (Some(lines), Some(c)) => current_line(lines, lyric_position(c.now(), timing.total())),
+        let current = match (visible_lyrics, video_pos) {
+            (Some(lines), Some(pos)) => current_line(lines, lyric_position(pos, timing.total())),
             _ => None,
         };
         let view = timing_view(
             current_key.as_ref(),
             lyrics.as_deref(),
             no_lyrics,
-            align.is_some(),
+            align.as_ref().is_some_and(|a| a.interactive),
             &timing,
             Shown {
                 song,
@@ -995,8 +1091,8 @@ mod tests {
     fn listening_again_needs_a_browser_with_lyrics_and_no_round_going() {
         let round = listen_again(false, "Chrome", Some("Chờ chút")).expect("a round");
         assert_eq!(
-            (round.exe, round.attempts, round.busy),
-            ("chrome.exe", 0, false)
+            (round.exe, round.failures, round.manual),
+            ("chrome.exe", 0, true)
         );
         assert_eq!(round.track_name, "Chờ chút");
         assert!(listen_again(true, "Chrome", Some("x")).is_none());
@@ -1051,31 +1147,50 @@ mod tests {
     }
 
     fn reading(recording_id: Option<&str>, shift_ms: i64) -> AlignOutcome {
+        reading_at(recording_id, shift_ms, 0)
+    }
+
+    fn reading_at(recording_id: Option<&str>, shift_ms: i64, pos: u64) -> AlignOutcome {
         let track = shazam::Found {
             recording_id: recording_id.map(str::to_owned),
             ..found("Song", 1.0)
         };
-        AlignOutcome::Reading(AlignReading { track, shift_ms })
+        AlignOutcome::Reading(AlignReading {
+            track,
+            shift_ms,
+            pos: secs(pos),
+        })
     }
 
     #[test]
     fn one_reading_does_not_confirm_an_offset() {
         let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
-        assert_eq!(align.accept(reading(None, -1200), false), Ok(None));
+        let mut timeline = Timeline::default();
+        assert!(align.observe(reading(None, -1200), &mut timeline).is_err());
+        assert_eq!(timeline.shift_at(secs(10)), None);
     }
 
     #[test]
     fn matching_readings_can_have_a_failure_and_a_conflict_between_them() {
         let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
-        assert_eq!(align.accept(reading(Some("1"), -1200), false), Ok(None));
+        let mut timeline = Timeline::default();
         assert!(
             align
-                .accept(AlignOutcome::Failed("no match".into()), false)
+                .observe(reading(Some("1"), -1200), &mut timeline)
                 .is_err()
         );
-        assert_eq!(align.accept(reading(Some("1"), -1701), false), Ok(None));
+        assert!(
+            align
+                .observe(AlignOutcome::NoMatch(secs(1)), &mut timeline)
+                .is_err()
+        );
+        assert!(
+            align
+                .observe(reading(Some("1"), -1701), &mut timeline)
+                .is_err()
+        );
         assert_eq!(
-            align.accept(reading(Some("1"), -700), false),
+            align.observe(reading(Some("1"), -700), &mut timeline),
             Ok(Some(-700))
         );
     }
@@ -1083,58 +1198,126 @@ mod tests {
     #[test]
     fn different_recordings_with_the_same_title_and_shift_do_not_agree() {
         let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
-        assert_eq!(align.accept(reading(Some("1"), 200), false), Ok(None));
-        assert_eq!(align.accept(reading(Some("2"), 200), false), Ok(None));
+        let mut timeline = Timeline::default();
+        assert!(
+            align
+                .observe(reading(Some("1"), 200), &mut timeline)
+                .is_err()
+        );
+        assert!(
+            align
+                .observe(reading(Some("2"), 200), &mut timeline)
+                .is_err()
+        );
+        assert_eq!(timeline.shift_at(secs(10)), None);
     }
 
     #[test]
     fn readings_without_ids_can_agree_on_title_artist_and_shift() {
         let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
-        assert_eq!(align.accept(reading(None, -1200), false), Ok(None));
+        let mut timeline = Timeline::default();
+        assert!(align.observe(reading(None, -1200), &mut timeline).is_err());
         let other_artist = AlignReading {
             track: shazam::Found {
                 artist: "y".into(),
                 ..found("Song", 1.0)
             },
             shift_ms: -1200,
+            pos: Duration::ZERO,
         };
+        assert!(
+            align
+                .observe(AlignOutcome::Reading(other_artist), &mut timeline)
+                .is_err()
+        );
         assert_eq!(
-            align.accept(AlignOutcome::Reading(other_artist), false),
+            align.observe(reading(None, -1150), &mut timeline),
+            Ok(Some(-1150))
+        );
+    }
+
+    #[test]
+    fn readings_before_a_seek_cannot_confirm_a_new_anchor() {
+        let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
+        let mut timeline = Timeline::default();
+        assert!(
+            align
+                .observe(reading(Some("1"), 200), &mut timeline)
+                .is_err()
+        );
+        align.reset_after_jump(1);
+        assert!(
+            align
+                .observe(reading_at(Some("1"), 250, 50), &mut timeline)
+                .is_err()
+        );
+        assert_eq!(
+            align.observe(reading_at(Some("1"), 250, 60), &mut timeline),
+            Ok(Some(250))
+        );
+        assert_eq!(timeline.shift_at(secs(49)), None);
+        assert_eq!(timeline.shift_at(secs(50)), Some(250));
+        assert!(!timeline.is_checked(secs(49)));
+    }
+
+    #[test]
+    fn confirmation_keeps_the_earlier_anchor_and_only_records_observed_gap() {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        let mut timeline = Timeline::default();
+        timeline.set_anchor(Duration::ZERO, 0);
+        assert_eq!(
+            align.observe(reading_at(Some("1"), -100, 58), &mut timeline),
             Ok(None)
         );
-        assert_eq!(align.accept(reading(None, -1150), false), Ok(Some(-1150)));
+        assert!(
+            align
+                .observe(AlignOutcome::NoMatch(secs(65)), &mut timeline)
+                .is_err()
+        );
+        assert!(
+            align
+                .observe(AlignOutcome::NoMatch(secs(75)), &mut timeline)
+                .is_err()
+        );
+        assert!(
+            align
+                .observe(reading_at(Some("1"), -20_000, 85), &mut timeline)
+                .is_err()
+        );
+        assert_eq!(timeline.shift_at(secs(85)), Some(0));
+        assert!(!timeline.in_gap(secs(70)));
+        assert_eq!(
+            align.observe(reading_at(Some("1"), -20_100, 95), &mut timeline),
+            Ok(Some(-20_100))
+        );
+        assert_eq!(timeline.shift_at(secs(84)), Some(0));
+        assert_eq!(timeline.shift_at(secs(85)), Some(-20_100));
+        assert!(timeline.in_gap(secs(65)));
+        assert!(!timeline.in_gap(secs(75)));
+        assert!(timeline.is_checked(secs(90)));
     }
 
     #[test]
-    fn a_seek_during_capture_cannot_count_toward_confirmation() {
-        let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
-        assert!(align.accept(reading(Some("1"), 200), true).is_err());
-        assert_eq!(align.accept(reading(Some("1"), 200), false), Ok(None));
-        assert_eq!(align.accept(reading(Some("1"), 250), false), Ok(Some(250)));
-    }
-
-    #[test]
-    fn applying_and_saving_the_offset_waits_for_confirmation() {
-        let mut align = listen_again(false, "chrome.exe", Some("Song")).unwrap();
-        let mut timing = Timing {
-            auto_ms: Some(-3000),
-            manual_ms: 200,
-            ..Timing::default()
-        };
-        let mut saved = Vec::new();
-        let pending = align.apply_reading(reading(Some("1"), -1200), false, &mut timing, |ms| {
-            saved.push(ms);
-        });
-        assert_eq!(pending, Ok(None));
-        assert_eq!(timing.total(), -2800);
-        assert!(saved.is_empty());
-
-        let confirmed = align.apply_reading(reading(Some("1"), -1250), false, &mut timing, |ms| {
-            saved.push(ms);
-        });
-        assert_eq!(confirmed, Ok(Some(-1250)));
-        assert_eq!(timing.total(), -1050);
-        assert_eq!(saved, [-1250]);
+    fn service_errors_do_not_make_a_gap() {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        let mut timeline = Timeline::default();
+        timeline.set_anchor(Duration::ZERO, 0);
+        assert!(
+            align
+                .observe(AlignOutcome::NoMatch(secs(65)), &mut timeline)
+                .is_err()
+        );
+        assert!(
+            align
+                .observe(AlignOutcome::Failed("offline".into()), &mut timeline)
+                .is_err()
+        );
+        assert!(
+            align
+                .observe(AlignOutcome::NoMatch(secs(85)), &mut timeline)
+                .is_err()
+        );
+        assert!(align.gap.is_none());
     }
 
     #[test]
