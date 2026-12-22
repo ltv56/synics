@@ -6,6 +6,7 @@ mod lrc;
 mod lrclib;
 mod offset;
 mod overlay;
+mod probe;
 mod shazam;
 mod smtc;
 mod timing_layout;
@@ -15,7 +16,6 @@ mod tray;
 
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
-use std::thread::sleep;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
@@ -23,9 +23,6 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
 use crate::engine::{DisplayState, Event};
-
-const PROBE_SAMPLES: u32 = 20;
-const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
@@ -37,18 +34,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("--probe") => match probe() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("cannot read media sessions: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        Some("--probe") => probe_cli(),
         Some("--capture") => capture_cli(),
         Some("--shazam") => shazam_cli(),
         _ => {
             eprintln!(
-                "usage: synics [--console | --probe | --capture <secs> <out.wav> [browser.exe] | --shazam <clip.wav> [--sig]]"
+                "usage: synics [--console | --probe [watch | play|pause|next|previous|seek <secs> <app>] | --capture <secs> <out.wav> [browser.exe] | --shazam <clip.wav> [--sig]]"
             );
             ExitCode::from(2)
         }
@@ -114,33 +105,19 @@ fn console() -> windows::core::Result<()> {
     )
 }
 
-fn probe() -> windows::core::Result<()> {
-    let manager = smtc::manager()?;
-    for n in 1..=PROBE_SAMPLES {
-        let (tracks, chosen) = smtc::read(&manager)?;
-        println!("-- sample {n}");
-        if tracks.is_empty() {
-            println!("no media session");
+fn probe_cli() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let Some(what) = probe::parse(&args) else {
+        eprintln!("usage: synics --probe [watch | play|pause|next|previous|seek <secs> <app>]");
+        return ExitCode::from(2);
+    };
+    match probe::run(what) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("probe failed: {e}");
+            ExitCode::FAILURE
         }
-        for (i, t) in tracks.iter().enumerate() {
-            let mark = if chosen == Some(i) { '*' } else { ' ' };
-            let age = t
-                .age
-                .map_or("never".into(), |a| format!("{:.1}s", a.as_secs_f64()));
-            println!("{mark} {} [{}]", t.app, t.status);
-            println!(
-                "    title={:?} artist={:?} album={:?}",
-                t.title, t.artist, t.album
-            );
-            println!(
-                "    position={:.1}s duration={:.1}s reported={age} ago",
-                t.position.as_secs_f64(),
-                t.duration.as_secs_f64()
-            );
-        }
-        sleep(PROBE_INTERVAL);
     }
-    Ok(())
 }
 
 fn capture_cli() -> ExitCode {

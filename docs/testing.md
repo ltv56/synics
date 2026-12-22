@@ -135,3 +135,16 @@ dimmed. Always dark.
 1. Play a song with synced lyrics. Check that the bar follows the vocals, then switch songs and check that it updates.
 2. Drag the bar between displays with different scaling. Check that the text stays sharp and the lyrics keep updating.
 3. Open Settings from the tray. Hold + until the offset repeats, then release it. The offset should stop changing.
+
+## Media sessions
+
+- `synics --probe` prints every media session 20 times, with the buttons each player offers (`controls:`).
+  `*` marks the one the lyrics follow.
+- `synics --probe watch` keeps the session chosen at the start and prints it beside a fresh list for about 60 s.
+  Switch tabs, start a second player or close the source and see what the held one does.
+- `synics --probe pause spotify` sends one command (`play`, `pause`, `next`, `previous`, `seek <secs>`) to the
+  session whose app id contains the last word. It must match exactly one session.
+
+Check: play a browser video, run `synics --probe pause <browser name>`: `accepted: true` and `after` shows
+`[paused]`. `synics --probe pause nothing` says no media session matches and exits 1.
+

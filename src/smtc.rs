@@ -1,3 +1,4 @@
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Graphics::Imaging::{
@@ -5,7 +6,7 @@ use windows::Graphics::Imaging::{
     ExifOrientationMode,
 };
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession as Session,
+    GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
@@ -14,11 +15,23 @@ use windows::core::Result;
 
 use crate::art::{self, Art};
 
+pub type Session = GlobalSystemMediaTransportControlsSession;
+pub type Sessions = (Vec<(Session, Track)>, Option<usize>);
+
 // the picture is shown small or blurred, so more pixels would be thrown away
 const MAX_ART_SIDE: u32 = 192;
 
 // 100 ns ticks from 1601 (Windows) to 1970 (Unix)
 const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Seek(Duration),
+}
 
 pub struct Track {
     pub app: String,
@@ -38,6 +51,12 @@ pub fn manager() -> Result<Manager> {
 
 /// All sessions, plus the index of the one to follow: playing first, else the current one.
 pub fn read(manager: &Manager) -> Result<(Vec<Track>, Option<usize>)> {
+    let (found, chosen) = read_sessions(manager)?;
+    Ok((found.into_iter().map(|(_, t)| t).collect(), chosen))
+}
+
+/// Like `read`, keeping each session so it can be held and commanded.
+pub fn read_sessions(manager: &Manager) -> Result<Sessions> {
     let current = manager
         .GetCurrentSession()
         .and_then(|s| s.SourceAppUserModelId())
@@ -46,15 +65,15 @@ pub fn read(manager: &Manager) -> Result<(Vec<Track>, Option<usize>)> {
     for session in manager.GetSessions()? {
         // a player closing mid-read must not hide the others
         if let Ok(t) = track(&session) {
-            tracks.push(t);
+            tracks.push((session, t));
         }
     }
     let chosen = tracks
         .iter()
-        .position(|t| t.status == "playing")
+        .position(|(_, t)| t.status == "playing")
         .or_else(|| {
             let id = current?.to_string_lossy();
-            tracks.iter().position(|t| t.app == id)
+            tracks.iter().position(|(_, t)| t.app == id)
         });
     Ok((tracks, chosen))
 }
@@ -98,7 +117,40 @@ fn decode(stream: &IRandomAccessStreamWithContentType) -> Result<Option<Art>> {
     }))
 }
 
-fn track(s: &Session) -> Result<Track> {
+/// The buttons the player says it takes right now.
+pub fn controls(s: &Session) -> Result<String> {
+    let c = s.GetPlaybackInfo()?.Controls()?;
+    let all = [
+        ("play", c.IsPlayEnabled()?),
+        ("pause", c.IsPauseEnabled()?),
+        ("next", c.IsNextEnabled()?),
+        ("previous", c.IsPreviousEnabled()?),
+        ("seek", c.IsPlaybackPositionEnabled()?),
+    ];
+    let on: Vec<&str> = all.iter().filter(|c| c.1).map(|c| c.0).collect();
+    Ok(on.join(" "))
+}
+
+/// Whether the player accepted `action`. None if it did not answer within `wait`.
+pub fn send(s: &Session, action: Action, wait: Duration) -> Result<Option<bool>> {
+    let op = match action {
+        Action::Play => s.TryPlayAsync()?,
+        Action::Pause => s.TryPauseAsync()?,
+        Action::Next => s.TrySkipNextAsync()?,
+        Action::Previous => s.TrySkipPreviousAsync()?,
+        Action::Seek(to) => {
+            let start = s.GetTimelineProperties()?.StartTime()?.duration;
+            s.TryChangePlaybackPositionAsync(start + (to.as_nanos() / 100) as i64)?
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    op.when(move |accepted| {
+        let _ = tx.send(accepted);
+    })?;
+    rx.recv_timeout(wait).ok().transpose()
+}
+
+pub fn track(s: &Session) -> Result<Track> {
     let media = s.TryGetMediaPropertiesAsync()?.join()?;
     let line = s.GetTimelineProperties()?;
     let status = match s.GetPlaybackInfo()?.PlaybackStatus()? {
