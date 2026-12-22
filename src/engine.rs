@@ -396,8 +396,8 @@ struct Align {
     readings: Vec<AlignReading>,
     /// The last reading that matched a confirmed shift.
     good: Option<AlignReading>,
-    /// The song was not recognised at some point after `good`.
-    missed: bool,
+    /// Where the song was last not recognised since `good`.
+    missed: Option<Duration>,
     last_checked: Option<Duration>,
     first_miss: Option<Duration>,
     gap: Option<(Duration, Duration)>,
@@ -417,7 +417,7 @@ impl Align {
             limited: 0,
             readings: Vec::new(),
             good: None,
-            missed: false,
+            missed: None,
             last_checked: None,
             first_miss: None,
             gap: None,
@@ -451,8 +451,6 @@ impl Align {
             }
             self.failures = 0;
             self.readings.clear();
-            self.good = None;
-            self.missed = false;
             self.last_checked = None;
             self.first_miss = None;
             self.gap = None;
@@ -484,7 +482,7 @@ impl Align {
             }
             AlignOutcome::NoMatch(pos) => {
                 self.failures += 1;
-                self.missed = true;
+                self.missed = Some(pos);
                 let first = *self.first_miss.get_or_insert(pos);
                 if first < pos && !self.manual && timeline.shift_at(first).is_some() {
                     self.gap = Some((first, pos));
@@ -522,8 +520,8 @@ impl Align {
             if self.readings.len() >= usize::from(ALIGN_ATTEMPTS) {
                 self.readings.remove(0);
             }
-            if self.missed
-                && let Some(good) = &self.good
+            if let (Some(good), Some(missed)) = (&self.good, self.missed)
+                && (good.pos..reading.pos).contains(&missed)
                 && timeline.segment_start(good.pos) == segment
                 && reading.follows_scene_after(good)
             {
@@ -561,7 +559,7 @@ impl Align {
     fn mark_checked(&mut self, timeline: &mut Timeline, first: Duration, latest: AlignReading) {
         let through = latest.pos.saturating_add(ALIGN_CLIP);
         self.good = Some(latest);
-        self.missed = false;
+        self.missed = None;
         let from = self
             .last_checked
             .replace(through)
@@ -1547,18 +1545,27 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_with_nothing_missed_or_after_a_seek_waits_for_a_second_reading() {
+    fn a_jump_with_nothing_missed_waits_for_a_second_reading() {
         let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
         let mut timeline = Timeline::default();
         timeline.set_anchor(Duration::ZERO, 0);
         let _ = align.observe(reading_at(Some("1"), 0, 58), &mut timeline);
         let _ = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
         assert_eq!(timeline.shown_shift_at(secs(90)), Some(0));
+    }
 
+    #[test]
+    fn a_pause_or_seek_during_a_scene_still_lets_one_reading_fix_the_lyrics() {
         let (mut align, mut timeline) = missed_after_a_good_part();
         align.reset_after_jump(1);
         let _ = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
-        assert_eq!(timeline.shown_shift_at(secs(90)), Some(0));
+        assert_eq!(timeline.shown_shift_at(secs(90)), Some(-20_000));
+
+        // back before the missed part: nothing was missed on the way there
+        let (mut align, mut timeline) = missed_after_a_good_part();
+        align.reset_after_jump(1);
+        let _ = align.observe(reading_at(Some("1"), -5_000, 62), &mut timeline);
+        assert_eq!(timeline.shown_shift_at(secs(64)), Some(0));
     }
 
     #[test]

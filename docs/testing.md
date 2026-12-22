@@ -64,7 +64,7 @@ Two readings for the same recording must agree within 500 ms to save a new offse
 at the earlier sample's video position in `%APPDATA%\synics\auto-offsets.json`. A positive offset shows lyrics earlier.
 After a missed sample, one reading is enough to move the lyrics, but not to save: it must be the recording heard
 before, 3 s or more later, and no later than the time since the last good sample allows. It holds until two readings
-agree or the old offset is heard again.
+agree or the old offset is heard again. A pause or seek does not undo any of this.
 
 Check:
 1. Play a music video in a browser, Spotify silent. After the first recognition, expect
