@@ -22,6 +22,8 @@ const ALIGN_FIRST_DELAY: Duration = Duration::from_secs(2);
 const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(10);
 const ALIGN_RECHECK: Duration = Duration::from_secs(30);
 const ALIGN_ATTEMPTS: u8 = 4;
+// from the start of a missed clip to when the next try has answered
+const ALIGN_MISS_HIDES: Duration = Duration::from_secs(20);
 // doubled each time Shazam still says it is asked too often; the first refusal is mostly a brief one
 const ALIGN_LIMITED_DELAY: Duration = Duration::from_secs(5);
 const ALIGN_LIMITED_MAX: Duration = Duration::from_secs(120);
@@ -398,6 +400,8 @@ struct Align {
     good: Option<AlignReading>,
     /// Where the song was last not recognised since `good`.
     missed: Option<Duration>,
+    /// Lyrics are hidden from here on, for `ALIGN_MISS_HIDES`.
+    hidden_from: Option<Duration>,
     last_checked: Option<Duration>,
     first_miss: Option<Duration>,
     gap: Option<(Duration, Duration)>,
@@ -418,6 +422,7 @@ impl Align {
             readings: Vec::new(),
             good: None,
             missed: None,
+            hidden_from: None,
             last_checked: None,
             first_miss: None,
             gap: None,
@@ -437,8 +442,15 @@ impl Align {
         !lyrics_off || self.manual
     }
 
+    /// Whether the song was just not recognised here, so its lyrics are probably wrong.
+    fn hides(&self, pos: Duration) -> bool {
+        self.hidden_from
+            .is_some_and(|from| (from..from + ALIGN_MISS_HIDES).contains(&pos))
+    }
+
     /// Nothing is heard from here on, so a gap can't be measured across it.
     fn pause(&mut self) {
+        self.hidden_from = None;
         self.first_miss = None;
         self.gap = None;
     }
@@ -483,6 +495,8 @@ impl Align {
             AlignOutcome::NoMatch(pos) => {
                 self.failures += 1;
                 self.missed = Some(pos);
+                // a song never heard here may just be one Shazam doesn't know
+                self.hidden_from = self.good.as_ref().map(|_| pos);
                 let first = *self.first_miss.get_or_insert(pos);
                 if first < pos && !self.manual && timeline.shift_at(first).is_some() {
                     self.gap = Some((first, pos));
@@ -496,6 +510,7 @@ impl Align {
             }
             AlignOutcome::Reading(reading) => reading,
         };
+        self.hidden_from = None;
         let naming = self.track_name.is_none();
         // until the song has a name, only a pair of answers ends the count of tries
         if !naming {
@@ -994,9 +1009,10 @@ where
         let video_pos = clock.as_ref().map(Clock::now);
         timing.auto_ms = video_pos.and_then(|pos| timeline.shown_shift_at(pos));
         let in_gap = video_pos.is_some_and(|pos| timeline.in_gap(pos))
-            || align
-                .as_ref()
-                .is_some_and(|a| a.first_miss.is_some() && a.gap.is_some());
+            || align.as_ref().is_some_and(|a| {
+                (a.first_miss.is_some() && a.gap.is_some())
+                    || video_pos.is_some_and(|pos| a.hides(pos))
+            });
         while let Ok(command) = commands.try_recv() {
             // counts with nothing playing too
             if let Command::SetLyrics(on) = command {
@@ -1558,6 +1574,7 @@ mod tests {
     fn a_pause_or_seek_during_a_scene_still_lets_one_reading_fix_the_lyrics() {
         let (mut align, mut timeline) = missed_after_a_good_part();
         align.reset_after_jump(1);
+        assert!(align.hides(secs(70)));
         let _ = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
         assert_eq!(timeline.shown_shift_at(secs(90)), Some(-20_000));
 
@@ -1566,6 +1583,34 @@ mod tests {
         align.reset_after_jump(1);
         let _ = align.observe(reading_at(Some("1"), -5_000, 62), &mut timeline);
         assert_eq!(timeline.shown_shift_at(secs(64)), Some(0));
+    }
+
+    #[test]
+    fn the_first_miss_in_a_known_song_hides_the_lyrics_for_one_more_try() {
+        let (mut align, mut timeline) = missed_after_a_good_part();
+        assert!(!align.hides(secs(64)));
+        assert!(align.hides(secs(65)));
+        assert!(align.hides(secs(84)));
+        // by then another answer should have come; without one, better wrong lyrics than none
+        assert!(!align.hides(secs(85)));
+        let _ = align.observe(AlignOutcome::NoMatch(secs(75)), &mut timeline);
+        assert!(align.hides(secs(94)));
+        // hearing the song again, confirmed or not, brings the lyrics back
+        let _ = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
+        assert!(!align.hides(secs(94)));
+
+        let (mut align, _) = missed_after_a_good_part();
+        align.pause();
+        assert!(!align.hides(secs(70)));
+    }
+
+    #[test]
+    fn a_song_not_heard_yet_is_not_hidden_by_one_miss() {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        let mut timeline = Timeline::default();
+        timeline.set_anchor(Duration::ZERO, 0);
+        let _ = align.observe(AlignOutcome::NoMatch(secs(65)), &mut timeline);
+        assert!(!align.hides(secs(66)));
     }
 
     #[test]
