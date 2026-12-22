@@ -62,15 +62,18 @@ then 120 s between tries, and prints `Shazam is busy, trying again in … s`. If
 (1 hour at most).
 Two readings for the same recording must agree within 500 ms to save a new offset. Synics saves the later reading
 at the earlier sample's video position in `%APPDATA%\synics\auto-offsets.json`. A positive offset shows lyrics earlier.
+After a missed sample, one reading is enough to move the lyrics, but not to save: it must be the recording heard
+before, 3 s or more later, and no later than the time since the last good sample allows. It holds until two readings
+agree or the old offset is heard again.
 
 Check:
 1. Play a music video in a browser, Spotify silent. After the first recognition, expect
    `retrying alignment: offset is not confirmed`. The offset file updates when `aligned: lyrics …` appears.
 2. Play across a scene inserted between parts of the same song. Once two readings after the scene agree, check the
-   lyrics there, then rewind to the earlier part. Replay the verified part and check that it uses both saved offsets
-   without capturing again. When the new offset shows lyrics 3 s or more later than the one before it, that many
-   seconds just before its position are taken as the inserted scene and hidden. Missed samples can hide part of a
-   scene too. Both edges are approximate.
+   lyrics there; they should be right from the first `offset is not confirmed` after the scene. Then rewind to the
+   earlier part. Replay the verified part and check that it uses both saved offsets without capturing again. When the
+   new offset shows lyrics 3 s or more later than the one before it, that many seconds just before its position are
+   taken as the inserted scene and hidden. Missed samples can hide part of a scene too. Both edges are approximate.
 3. Mute the tab before it starts. After four unsuccessful attempts, expect `not aligned` and the last failure reason.
 4. Seek or pause during a capture. Synics discards the interrupted reading. A prior saved offset stays in effect.
 5. Put the song in `offsets.json`: it is still listened to, and the hand value is added to the measured one.

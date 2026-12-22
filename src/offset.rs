@@ -159,13 +159,16 @@ fn matches_song(song: &Song, artist: &str, title: &str, duration: Duration) -> b
 // checked ranges this close are one: playback is only looked at every so often
 const CHECKED_JOIN_MS: u64 = 1000;
 // a smaller step back is a correction, not a scene put into the video
-const MIN_INSERT_MS: u64 = 3000;
+pub const MIN_INSERT_MS: u64 = 3000;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Timeline {
     anchors: Vec<Anchor>,
     gaps: Vec<Span>,
     checked: Vec<Span>,
+    /// One reading after a scene, shown until a second one settles it. Never saved.
+    #[serde(skip)]
+    trial: Option<Anchor>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -206,12 +209,43 @@ impl Timeline {
         self.anchor_at(pos).map(|a| a.offset_ms)
     }
 
+    /// The shift to show lyrics with: like `shift_at`, but an unconfirmed one counts too.
+    pub fn shown_shift_at(&self, pos: Duration) -> Option<i64> {
+        self.trial_at(pos)
+            .map(|a| a.offset_ms)
+            .or_else(|| self.shift_at(pos))
+    }
+
+    fn trial_at(&self, pos: Duration) -> Option<Anchor> {
+        // a confirmed anchor further on knows better there
+        self.trial.filter(|t| {
+            let confirmed = self.anchor_at(pos).map_or(0, |a| a.start_ms);
+            t.start_ms <= millis(pos) && confirmed <= t.start_ms
+        })
+    }
+
+    pub fn try_shift(&mut self, pos: Duration, offset_ms: i64) {
+        // two single readings are equally good, so the first one stays
+        self.trial.get_or_insert(Anchor {
+            start_ms: millis(pos),
+            offset_ms,
+        });
+    }
+
+    /// The confirmed shift was heard at `pos`, so an unconfirmed one there was wrong.
+    pub fn drop_trial_at(&mut self, pos: Duration) {
+        if self.trial_at(pos).is_some() {
+            self.trial = None;
+        }
+    }
+
     pub fn segment_start(&self, pos: Duration) -> Option<Duration> {
         self.anchor_at(pos)
             .map(|a| Duration::from_millis(a.start_ms))
     }
 
     pub fn set_anchor(&mut self, pos: Duration, offset_ms: i64) {
+        self.trial = None;
         let start_ms = millis(pos);
         let anchor = Anchor {
             start_ms,
@@ -610,5 +644,24 @@ mod tests {
     fn broken_file_means_no_offset() {
         let offsets = Offsets::parse("{ not json");
         assert_eq!(offsets.shift_ms("a", "t", Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn an_unconfirmed_shift_ends_where_a_confirmed_one_starts() {
+        let at = Duration::from_secs;
+        let mut timeline = Timeline::default();
+        timeline.set_anchor(at(0), 0);
+        timeline.set_anchor(at(200), -50_000);
+        timeline.try_shift(at(100), -20_000);
+        timeline.try_shift(at(110), -30_000);
+        assert_eq!(timeline.shown_shift_at(at(99)), Some(0));
+        assert_eq!(timeline.shown_shift_at(at(150)), Some(-20_000));
+        assert_eq!(timeline.shown_shift_at(at(200)), Some(-50_000));
+        // the old shift heard before it, or after the next anchor, says nothing about it
+        timeline.drop_trial_at(at(99));
+        timeline.drop_trial_at(at(200));
+        assert_eq!(timeline.shown_shift_at(at(150)), Some(-20_000));
+        timeline.drop_trial_at(at(150));
+        assert_eq!(timeline.shown_shift_at(at(150)), Some(0));
     }
 }

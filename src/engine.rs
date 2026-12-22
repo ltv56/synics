@@ -4,7 +4,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::art::Art;
-use crate::offset::{AutoOffsets, Offsets, Timeline, lead_from};
+use crate::offset::{AutoOffsets, MIN_INSERT_MS, Offsets, Timeline, lead_from};
 use crate::{capture, lrc, lrclib, shazam, smtc};
 
 const SMTC_POLL: Duration = Duration::from_millis(500);
@@ -313,14 +313,26 @@ struct AlignReading {
 
 impl AlignReading {
     fn agrees_with(&self, other: &Self) -> bool {
-        let same_recording = match (&self.track.recording_id, &other.track.recording_id) {
+        self.same_recording(other) && self.shift_ms.abs_diff(other.shift_ms) <= ALIGN_AGREEMENT_MS
+    }
+
+    fn same_recording(&self, other: &Self) -> bool {
+        match (&self.track.recording_id, &other.track.recording_id) {
             (Some(a), Some(b)) => a == b,
             (None, None) => {
                 self.track.title == other.track.title && self.track.artist == other.track.artist
             }
             _ => false,
-        };
-        same_recording && self.shift_ms.abs_diff(other.shift_ms) <= ALIGN_AGREEMENT_MS
+        }
+    }
+
+    /// Whether a scene put into the video since `good` explains this reading. A repeated chorus
+    /// can match the wrong spot, but seldom one that fits the time that has passed.
+    fn follows_scene_after(&self, good: &Self) -> bool {
+        // the scene can end inside this clip
+        let longest = (self.pos + ALIGN_CLIP).saturating_sub(good.pos).as_millis();
+        let added = u64::try_from(good.shift_ms.saturating_sub(self.shift_ms)).unwrap_or(0);
+        self.same_recording(good) && added >= MIN_INSERT_MS && u128::from(added) <= longest
     }
 }
 
@@ -381,6 +393,10 @@ struct Align {
     /// Rate limit answers in a row. Not failures: the song can still be heard later.
     limited: u32,
     readings: Vec<AlignReading>,
+    /// The last reading that matched a confirmed shift.
+    good: Option<AlignReading>,
+    /// The song was not recognised at some point after `good`.
+    missed: bool,
     last_checked: Option<Duration>,
     first_miss: Option<Duration>,
     gap: Option<(Duration, Duration)>,
@@ -399,6 +415,8 @@ impl Align {
             failures: 0,
             limited: 0,
             readings: Vec::new(),
+            good: None,
+            missed: false,
             last_checked: None,
             first_miss: None,
             gap: None,
@@ -432,6 +450,8 @@ impl Align {
             }
             self.failures = 0;
             self.readings.clear();
+            self.good = None;
+            self.missed = false;
             self.last_checked = None;
             self.first_miss = None;
             self.gap = None;
@@ -461,6 +481,7 @@ impl Align {
             }
             AlignOutcome::NoMatch(pos) => {
                 self.failures += 1;
+                self.missed = true;
                 let first = *self.first_miss.get_or_insert(pos);
                 if first < pos && !self.manual && timeline.shift_at(first).is_some() {
                     self.gap = Some((first, pos));
@@ -486,7 +507,8 @@ impl Align {
             known.is_some_and(|ms| ms.abs_diff(reading.shift_ms) <= ALIGN_AGREEMENT_MS);
         // a shift saved earlier says nothing about which song this is
         if same_shift && !self.manual && !naming {
-            self.mark_checked(timeline, reading.pos, reading.pos);
+            timeline.drop_trial_at(reading.pos);
+            self.mark_checked(timeline, reading.pos, reading);
             return Ok(None);
         }
 
@@ -496,6 +518,13 @@ impl Align {
         let Some(first) = first.map(|prior| prior.pos) else {
             if self.readings.len() >= usize::from(ALIGN_ATTEMPTS) {
                 self.readings.remove(0);
+            }
+            if self.missed
+                && let Some(good) = &self.good
+                && timeline.segment_start(good.pos) == segment
+                && reading.follows_scene_after(good)
+            {
+                timeline.try_shift(reading.pos, reading.shift_ms);
             }
             self.readings.push(reading);
             if naming {
@@ -521,12 +550,15 @@ impl Align {
             self.track_name = Some(reading.track.title.clone());
             self.heard = Some((reading.track.title.clone(), reading.track.artist.clone()));
         }
-        self.mark_checked(timeline, first, reading.pos);
-        Ok(Some(reading.shift_ms))
+        let shift_ms = reading.shift_ms;
+        self.mark_checked(timeline, first, reading);
+        Ok(Some(shift_ms))
     }
 
-    fn mark_checked(&mut self, timeline: &mut Timeline, first: Duration, latest: Duration) {
-        let through = latest.saturating_add(ALIGN_CLIP);
+    fn mark_checked(&mut self, timeline: &mut Timeline, first: Duration, latest: AlignReading) {
+        let through = latest.pos.saturating_add(ALIGN_CLIP);
+        self.good = Some(latest);
+        self.missed = false;
         let from = self
             .last_checked
             .replace(through)
@@ -782,7 +814,7 @@ where
                                         &track.title,
                                         track.duration,
                                     ),
-                                    auto_ms: timeline.shift_at(track.position),
+                                    auto_ms: timeline.shown_shift_at(track.position),
                                 };
 
                                 if track.duration >= VIDEO_MAX_DURATION {
@@ -959,7 +991,7 @@ where
         }
 
         let video_pos = clock.as_ref().map(Clock::now);
-        timing.auto_ms = video_pos.and_then(|pos| timeline.shift_at(pos));
+        timing.auto_ms = video_pos.and_then(|pos| timeline.shown_shift_at(pos));
         let in_gap = video_pos.is_some_and(|pos| timeline.in_gap(pos))
             || align
                 .as_ref()
@@ -1458,6 +1490,83 @@ mod tests {
         assert!(!timeline.in_gap(secs(60)));
         assert!(!timeline.in_gap(secs(85)));
         assert!(timeline.is_checked(secs(90)));
+    }
+
+    /// A song heard well at 58 s with no shift, then missed at 65 s.
+    fn missed_after_a_good_part() -> (Align, Timeline) {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        let mut timeline = Timeline::default();
+        timeline.set_anchor(Duration::ZERO, 0);
+        let good = align.observe(reading_at(Some("1"), 0, 58), &mut timeline);
+        assert_eq!(good, Ok(None));
+        let missed = align.observe(AlignOutcome::NoMatch(secs(65)), &mut timeline);
+        assert!(missed.is_err());
+        (align, timeline)
+    }
+
+    #[test]
+    fn the_first_reading_after_a_scene_is_shown_but_not_saved() {
+        let (mut align, mut timeline) = missed_after_a_good_part();
+        let first = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
+        assert!(first.is_err());
+        assert_eq!(timeline.shown_shift_at(secs(84)), Some(0));
+        assert_eq!(timeline.shown_shift_at(secs(85)), Some(-20_000));
+        assert_eq!(timeline.shift_at(secs(85)), Some(0));
+        let saved = serde_json::to_string(&timeline).unwrap();
+        assert!(!saved.contains("20000"), "{saved}");
+        // a busy Shazam or a run of misses does not take it away
+        let _ = align.observe(AlignOutcome::RateLimited(None), &mut timeline);
+        let _ = align.observe(AlignOutcome::NoMatch(secs(125)), &mut timeline);
+        assert_eq!(timeline.shown_shift_at(secs(130)), Some(-20_000));
+        // the second one replaces it for good
+        assert_eq!(
+            align.observe(reading_at(Some("1"), -20_100, 135), &mut timeline),
+            Ok(Some(-20_100))
+        );
+        assert_eq!(timeline.shown_shift_at(secs(140)), Some(-20_100));
+        assert_eq!(timeline.shift_at(secs(140)), Some(-20_100));
+    }
+
+    #[test]
+    fn a_reading_that_cannot_be_an_inserted_scene_waits_for_a_second_one() {
+        // 85 s + the 8 s clip is 35 s after the last good part, so no scene can be longer
+        for (recording, shift) in [("2", -20_000), ("1", -35_001), ("1", -2_999), ("1", 20_000)] {
+            let (mut align, mut timeline) = missed_after_a_good_part();
+            let first = align.observe(reading_at(Some(recording), shift, 85), &mut timeline);
+            assert!(first.is_err());
+            assert_eq!(timeline.shown_shift_at(secs(90)), Some(0), "{shift}");
+        }
+        for shift in [-35_000, -3_000] {
+            let (mut align, mut timeline) = missed_after_a_good_part();
+            let _ = align.observe(reading_at(Some("1"), shift, 85), &mut timeline);
+            assert_eq!(timeline.shown_shift_at(secs(90)), Some(shift));
+        }
+    }
+
+    #[test]
+    fn a_jump_with_nothing_missed_or_after_a_seek_waits_for_a_second_reading() {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        let mut timeline = Timeline::default();
+        timeline.set_anchor(Duration::ZERO, 0);
+        let _ = align.observe(reading_at(Some("1"), 0, 58), &mut timeline);
+        let _ = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
+        assert_eq!(timeline.shown_shift_at(secs(90)), Some(0));
+
+        let (mut align, mut timeline) = missed_after_a_good_part();
+        align.reset_after_jump(1);
+        let _ = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
+        assert_eq!(timeline.shown_shift_at(secs(90)), Some(0));
+    }
+
+    #[test]
+    fn hearing_the_old_shift_again_drops_the_unconfirmed_one() {
+        let (mut align, mut timeline) = missed_after_a_good_part();
+        let _ = align.observe(reading_at(Some("1"), -20_000, 85), &mut timeline);
+        assert_eq!(
+            align.observe(reading_at(Some("1"), 0, 95), &mut timeline),
+            Ok(None)
+        );
+        assert_eq!(timeline.shown_shift_at(secs(100)), Some(0));
     }
 
     #[test]
