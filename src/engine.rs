@@ -21,6 +21,8 @@ const ALIGN_FIRST_DELAY: Duration = Duration::from_secs(2);
 const ALIGN_RETRY_DELAY: Duration = Duration::from_secs(10);
 const ALIGN_RECHECK: Duration = Duration::from_secs(30);
 const ALIGN_ATTEMPTS: u8 = 4;
+// doubled each time Shazam still says it is asked too often, up to four times this
+const ALIGN_LIMITED_DELAY: Duration = Duration::from_secs(30);
 const ALIGN_AGREEMENT_MS: u64 = 500;
 // players publish the picture after the title, sometimes showing the last song's one first
 const ART_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(2500)];
@@ -290,6 +292,7 @@ fn shift_from(found: &shazam::Found, track_name: &str, video_pos: Duration) -> R
 enum AlignOutcome {
     Reading(AlignReading),
     NoMatch(Duration),
+    RateLimited(Option<Duration>),
     Failed(String),
 }
 
@@ -337,6 +340,7 @@ fn align_once(exe: &str, track_name: &str, pos0: Duration, at0: Instant) -> Alig
             Err(e) => Failed(e),
         },
         shazam::Outcome::NoMatch => AlignOutcome::NoMatch(at_start),
+        shazam::Outcome::RateLimited(wait) => AlignOutcome::RateLimited(wait),
         shazam::Outcome::Error(e) => Failed(format!("shazam: {e}")),
     }
 }
@@ -350,6 +354,8 @@ struct Align {
     interactive: bool,
     manual: bool,
     failures: u8,
+    /// Rate limit answers in a row. Not failures: the song can still be heard later.
+    limited: u32,
     readings: Vec<AlignReading>,
     last_checked: Option<Duration>,
     first_miss: Option<Duration>,
@@ -366,6 +372,7 @@ impl Align {
             interactive: true,
             manual: false,
             failures: 0,
+            limited: 0,
             readings: Vec::new(),
             last_checked: None,
             first_miss: None,
@@ -376,7 +383,9 @@ impl Align {
     fn reset_after_jump(&mut self, jumps: u32) {
         if jumps != self.jumps {
             self.jumps = jumps;
-            self.next_try = Instant::now() + ALIGN_FIRST_DELAY;
+            if self.limited == 0 {
+                self.next_try = Instant::now() + ALIGN_FIRST_DELAY;
+            }
             self.failures = 0;
             self.readings.clear();
             self.last_checked = None;
@@ -390,7 +399,21 @@ impl Align {
         outcome: AlignOutcome,
         timeline: &mut Timeline,
     ) -> Result<Option<i64>, String> {
+        if !matches!(outcome, AlignOutcome::RateLimited(_)) {
+            self.limited = 0;
+        }
         let reading = match outcome {
+            AlignOutcome::RateLimited(asked) => {
+                let wait = asked.unwrap_or(ALIGN_LIMITED_DELAY * (1 << self.limited.min(2)));
+                self.limited = self.limited.saturating_add(1);
+                self.next_try = Instant::now() + wait;
+                self.first_miss = None;
+                self.interactive = false;
+                return Err(format!(
+                    "Shazam is busy, trying again in {} s",
+                    wait.as_secs()
+                ));
+            }
             AlignOutcome::NoMatch(pos) => {
                 self.failures += 1;
                 let first = *self.first_miss.get_or_insert(pos);
@@ -776,7 +799,9 @@ where
             let (Some(a), Some(key)) = (align.as_mut(), current_key.as_ref()) else {
                 continue;
             };
-            if clock.as_ref().is_none_or(|c| c.jumps != jumps) {
+            // a rate limit still counts after a seek: it is about us, not the position
+            let limited = matches!(outcome, AlignOutcome::RateLimited(_));
+            if !limited && clock.as_ref().is_none_or(|c| c.jumps != jumps) {
                 continue;
             }
             match a.observe(outcome, &mut timeline) {
@@ -1297,6 +1322,40 @@ mod tests {
         assert!(!timeline.in_gap(secs(60)));
         assert!(!timeline.in_gap(secs(85)));
         assert!(timeline.is_checked(secs(90)));
+    }
+
+    #[test]
+    fn a_rate_limit_is_waited_out_and_does_not_end_the_round() {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        let mut timeline = Timeline::default();
+        // half a minute, then one, then two at the most
+        for wait in [30, 60, 120, 120, 120] {
+            assert!(
+                align
+                    .observe(AlignOutcome::RateLimited(None), &mut timeline)
+                    .is_err()
+            );
+            let left = align.next_try.saturating_duration_since(Instant::now());
+            assert!(left > secs(wait - 1) && left <= secs(wait), "{left:?}");
+        }
+        assert_eq!(align.failures, 0);
+        assert!(!align.interactive);
+        // a seek must not cut the wait short
+        align.reset_after_jump(1);
+        assert!(align.next_try > Instant::now() + secs(100));
+        // any other answer means the limit is over
+        let _ = align.observe(AlignOutcome::NoMatch(secs(5)), &mut timeline);
+        let _ = align.observe(AlignOutcome::RateLimited(None), &mut timeline);
+        assert!(align.next_try <= Instant::now() + secs(30));
+    }
+
+    #[test]
+    fn the_wait_shazam_asks_for_is_used() {
+        let mut align = Align::new("chrome.exe", "Song".into(), Duration::ZERO);
+        let asked = AlignOutcome::RateLimited(Some(secs(30)));
+        assert!(align.observe(asked, &mut Timeline::default()).is_err());
+        let left = align.next_try.saturating_duration_since(Instant::now());
+        assert!(left > secs(29) && left <= secs(30), "{left:?}");
     }
 
     #[test]

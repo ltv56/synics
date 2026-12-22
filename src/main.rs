@@ -209,6 +209,10 @@ fn shazam_cli() -> ExitCode {
             println!("no match");
             ExitCode::SUCCESS
         }
+        shazam::Outcome::RateLimited(_) => {
+            eprintln!("Shazam lookup failed: too many requests, try again later");
+            ExitCode::FAILURE
+        }
         shazam::Outcome::Error(e) => {
             eprintln!("Shazam lookup failed: {e}");
             ExitCode::FAILURE

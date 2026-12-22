@@ -309,6 +309,7 @@ pub fn signature_uri(samples: &[i16]) -> String {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ASKED_WAIT: Duration = Duration::from_secs(60 * 60);
 // Shazam's app endpoint refuses a browser's user agent
 const USER_AGENT: &str = "Dalvik/2.1.0 (Linux; U; Android 5.0.2; VS980 4G Build/LRX22G)";
 
@@ -316,6 +317,8 @@ const USER_AGENT: &str = "Dalvik/2.1.0 (Linux; U; Android 5.0.2; VS980 4G Build/
 pub enum Outcome {
     Found(Found),
     NoMatch,
+    /// Shazam refused because it was asked too often, maybe saying how long to wait.
+    RateLimited(Option<Duration>),
     Error(String),
 }
 
@@ -384,16 +387,29 @@ pub fn recognise(samples: &[i16]) -> Outcome {
         Err(e) => return Outcome::Error(e.to_string()),
     };
     let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let text = match resp.body_mut().read_to_string() {
         Ok(text) => text,
         Err(e) => return Outcome::Error(e.to_string()),
     };
-    if status != 200 {
-        return Outcome::Error(format!("Shazam answered HTTP {status}"));
-    }
-    match parse_match(&text) {
-        Some(found) => Outcome::Found(found),
-        None => Outcome::NoMatch,
+    outcome(status, retry_after.as_deref(), &text)
+}
+
+// only the form in seconds is read; a date falls back to our own wait
+fn asked_wait(retry_after: Option<&str>) -> Option<Duration> {
+    let secs: u64 = retry_after?.trim().parse().ok()?;
+    (secs > 0).then(|| Duration::from_secs(secs).min(MAX_ASKED_WAIT))
+}
+
+fn outcome(status: u16, retry_after: Option<&str>, body: &str) -> Outcome {
+    match status {
+        200 => parse_match(body).map_or(Outcome::NoMatch, Outcome::Found),
+        429 => Outcome::RateLimited(asked_wait(retry_after)),
+        _ => Outcome::Error(format!("Shazam answered HTTP {status}")),
     }
 }
 
@@ -439,6 +455,25 @@ pub fn parse_match(body: &str) -> Option<Found> {
 mod tests {
     use super::*;
     use crate::capture::wav;
+
+    #[test]
+    fn too_many_requests_is_told_apart_from_other_failures() {
+        assert!(matches!(outcome(429, None, ""), Outcome::RateLimited(None)));
+        assert!(matches!(outcome(500, None, ""), Outcome::Error(_)));
+        assert!(matches!(
+            outcome(200, None, r#"{"matches":[]}"#),
+            Outcome::NoMatch
+        ));
+        let wait = |header| match outcome(429, Some(header), "") {
+            Outcome::RateLimited(wait) => wait.map(|w| w.as_secs()),
+            _ => panic!("not a rate limit"),
+        };
+        assert_eq!(wait("30"), Some(30));
+        assert_eq!(wait(" 7 "), Some(7));
+        assert_eq!(wait("0"), None);
+        assert_eq!(wait("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(wait("99999999"), Some(3600));
+    }
 
     #[test]
     fn wav_round_trips() {
